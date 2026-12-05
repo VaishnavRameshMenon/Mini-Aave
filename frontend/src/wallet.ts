@@ -1,4 +1,3 @@
-
 import { ethers } from "ethers";
 
 export const CHAIN_ID = 31337;

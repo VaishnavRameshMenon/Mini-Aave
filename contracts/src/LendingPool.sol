@@ -150,11 +150,19 @@ contract LendingPool is Ownable, ReentrancyGuard {
     function withdrawCollateral(address asset, uint256 amount) external nonReentrant {
         require(reserves[asset].active, "Unsupported asset");
         require(amount > 0, "Amount must be greater than zero");
+
         uint256 userCollateral = collateralBalance[asset][msg.sender];
         require(userCollateral >= amount, "Insufficient collateral");
+
+        // Update collateral first, then validate the remaining position.
         collateralBalance[asset][msg.sender] = userCollateral - amount;
         totalCollateral[asset] -= amount;
-        require(_userDebtValueUSD(msg.sender) <= _userBorrowCapacityUSD(msg.sender), "Withdrawal exceeds borrowing limit");
+
+        uint256 debtValue = _userDebtValueUSD(msg.sender);
+        if (debtValue > 0) {
+            require(debtValue <= _userBorrowCapacityUSD(msg.sender), "Withdrawal exceeds borrowing limit");
+        }
+
         require(IERC20(asset).balanceOf(address(this)) >= amount, "Insufficient token liquidity");
         IERC20(asset).safeTransfer(msg.sender, amount);
         emit CollateralWithdrawn(msg.sender, asset, amount);
