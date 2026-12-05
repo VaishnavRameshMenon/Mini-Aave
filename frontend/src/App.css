@@ -788,3 +788,10 @@ button:disabled {
 .market-action {
     margin-top: 18px
 }
+
+.activity-table-wrap { overflow-x: auto; }
+.activity-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; white-space: nowrap; }
+.activity-table th { color: var(--muted); font-weight: 600; padding: 12px 14px; border-bottom: 1px solid var(--border); }
+.activity-table td { padding: 14px; border-bottom: 1px solid #eff2ef; }
+.activity-table a { color: var(--green-strong); text-decoration: none; }
+.activity-table a:hover { text-decoration: underline; }

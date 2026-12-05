@@ -1,58 +1,54 @@
 import { ethers } from "ethers";
 
-export const CHAIN_ID = 31337;
+declare global {
+  interface Window {
+    ethereum?: ethers.Eip1193Provider & {
+      on?: (event: string, listener: (...args: any[]) => void) => void;
+      removeListener?: (event: string, listener: (...args: any[]) => void) => void;
+    };
+  }
+}
 
+const env = import.meta.env;
+export const CHAIN_ID = Number(env.VITE_CHAIN_ID || 31337);
+export const CHAIN_NAME = env.VITE_CHAIN_NAME || (CHAIN_ID === 31337 ? "Anvil Local" : `EVM ${CHAIN_ID}`);
+export const EXPLORER_URL = env.VITE_EXPLORER_URL || "";
+export const DEPLOYMENT_BLOCK = Number(env.VITE_DEPLOYMENT_BLOCK || 0);
 export const CONTRACTS = {
-    USDC: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
-    WETH: "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512",
-    LENDING_POOL: "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0",
-    PRICE_ORACLE: "0x75537828f2ce51be7289709686A69CbFDbB714F1",
+  USDC: env.VITE_USDC_ADDRESS || (CHAIN_ID === 31337 ? "0x5FbDB2315678afecb367f032d93F642f64180aa3" : ""),
+  WETH: env.VITE_WETH_ADDRESS || (CHAIN_ID === 31337 ? "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512" : ""),
+  LENDING_POOL: env.VITE_LENDING_POOL_ADDRESS || (CHAIN_ID === 31337 ? "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0" : ""),
+  PRICE_ORACLE: env.VITE_PRICE_ORACLE_ADDRESS || (CHAIN_ID === 31337 ? "0x75537828f2ce51be7289709686A69CbFDbB714F1" : ""),
 };
-
-export const RPC_URL = "http://127.0.0.1:8545";
+export const RPC_URL = env.VITE_RPC_URL || "http://127.0.0.1:8545";
+export const NETWORK_CONFIGURED = Object.values(CONTRACTS).every((address) => ethers.isAddress(address));
 
 export async function getBrowserProvider() {
-    if (!window.ethereum) {
-        throw new Error("MetaMask is not installed.");
-    }
-
-    return new ethers.BrowserProvider(window.ethereum);
+  if (!window.ethereum) throw new Error("MetaMask was not found. Install the MetaMask browser extension and try again.");
+  return new ethers.BrowserProvider(window.ethereum);
 }
 
 export async function getSigner() {
-    const provider = await getBrowserProvider();
-    return provider.getSigner();
+  return (await getBrowserProvider()).getSigner();
 }
 
-export async function ensureAnvilNetwork() {
-    if (!window.ethereum) {
-        throw new Error("MetaMask is not installed.");
-    }
-
-    try {
-        await window.ethereum.request({
-            method: "wallet_switchEthereumChain",
-            params: [{ chainId: "0x7a69" }],
-        });
-    } catch (error: any) {
-        if (error.code === 4902) {
-            await window.ethereum.request({
-                method: "wallet_addEthereumChain",
-                params: [
-                    {
-                        chainId: "0x7a69",
-                        chainName: "Anvil Local",
-                        nativeCurrency: {
-                            name: "Ether",
-                            symbol: "ETH",
-                            decimals: 18,
-                        },
-                        rpcUrls: ["http://127.0.0.1:8545"],
-                    },
-                ],
-            });
-        } else {
-            throw error;
-        }
-    }
+export async function ensureConfiguredNetwork() {
+  if (!window.ethereum) throw new Error("MetaMask was not found.");
+  const chainId = `0x${CHAIN_ID.toString(16)}`;
+  try {
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
+  } catch (error) {
+    const code = (error as { code?: number }).code;
+    if (code !== 4902) throw error;
+    await window.ethereum.request({
+      method: "wallet_addEthereumChain",
+      params: [{
+        chainId,
+        chainName: CHAIN_NAME,
+        nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+        rpcUrls: [RPC_URL],
+        ...(EXPLORER_URL ? { blockExplorerUrls: [EXPLORER_URL] } : {}),
+      }],
+    });
+  }
 }

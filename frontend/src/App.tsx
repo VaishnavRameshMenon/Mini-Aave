@@ -10,16 +10,14 @@ import PoolAbi from "./abis/LendingPool.json";
 import {
   CONTRACTS,
   CHAIN_ID,
+  CHAIN_NAME,
+  NETWORK_CONFIGURED,
+  DEPLOYMENT_BLOCK,
+  EXPLORER_URL,
   getBrowserProvider,
   getSigner,
-  ensureAnvilNetwork,
+  ensureConfiguredNetwork,
 } from "./wallet";
-
-declare global {
-  interface Window {
-    ethereum?: any;
-  }
-}
 
 const USDC_DECIMALS = 6;
 const WETH_DECIMALS = 18;
@@ -34,12 +32,16 @@ function App() {
   const [collateralWETH, setCollateralWETH] = useState("0");
   const [healthFactor, setHealthFactor] = useState("—");
 
+  const [debtUsd, setDebtUsd] = useState("0");
+  const [capacityUsd, setCapacityUsd] = useState("0");
+  const [availableBorrowUsd, setAvailableBorrowUsd] = useState("0");
   const [amount, setAmount] = useState("");
   const [asset, setAsset] = useState("USDC");
   const [activePage, setActivePage] = useState("Overview");
 
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [activity, setActivity] = useState<Array<{ hash: string; type: string; asset: string; amount: string; block: number; timestamp: number }>>([]);
 
   const connected = !!account;
   const correctNetwork = chainId === CHAIN_ID;
@@ -47,10 +49,8 @@ function App() {
   async function connectWallet() {
     try {
       setMessage("Connecting wallet...");
-      await ensureAnvilNetwork();
-
       const provider = await getBrowserProvider();
-      const accounts = await provider.send("eth_requestAccounts", []);
+      await provider.send("eth_requestAccounts", []);
       const signer = await provider.getSigner();
       const address = await signer.getAddress();
 
@@ -58,7 +58,7 @@ function App() {
 
       setAccount(address);
       setChainId(Number(network.chainId));
-      setMessage("Wallet connected.");
+      setMessage(Number(network.chainId) === CHAIN_ID ? "Wallet connected." : `Connected. Switch to ${CHAIN_NAME} to use the markets.`);
 
       await refreshData(address);
     } catch (err: any) {
@@ -67,7 +67,7 @@ function App() {
   }
 
   async function refreshData(user = account) {
-    if (!user || !window.ethereum) return;
+    if (!user || !window.ethereum || !NETWORK_CONFIGURED) return;
 
     try {
       const provider = await getBrowserProvider();
@@ -123,6 +123,15 @@ function App() {
         ethers.formatUnits(wethCollateral, WETH_DECIMALS)
       );
 
+      const [debtValue, capacity, available] = await Promise.all([
+        pool.getUserDebtUSD(user),
+        pool.getBorrowCapacityUSD(user),
+        pool.getAvailableBorrowUSD(user),
+      ]);
+      setDebtUsd(ethers.formatUnits(debtValue, 8));
+      setCapacityUsd(ethers.formatUnits(capacity, 8));
+      setAvailableBorrowUsd(ethers.formatUnits(available, 8));
+
       // Health factor
       try {
         const hf = await pool.getHealthFactor(user);
@@ -145,9 +154,46 @@ function App() {
     }
   }
 
+  async function loadActivity(user = account) {
+    if (!user || !window.ethereum || !NETWORK_CONFIGURED) return;
+    try {
+      const provider = await getBrowserProvider();
+      const pool = new ethers.Contract(CONTRACTS.LENDING_POOL, PoolAbi, provider);
+      const userTopic = ethers.zeroPadValue(user, 32);
+      const events = [
+        ["Supplied", "Supplied(address,address,uint256)", 1],
+        ["Withdrawn", "Withdrawn(address,address,uint256)", 1],
+        ["Borrowed", "Borrowed(address,address,uint256)", 1],
+        ["Repaid", "Repaid(address,address,uint256)", 1],
+        ["CollateralDeposited", "CollateralDeposited(address,address,uint256)", 1],
+        ["CollateralWithdrawn", "CollateralWithdrawn(address,address,uint256)", 1],
+      ] as const;
+      const logs = await Promise.all(events.map(([, signature, topicIndex]) =>
+        provider.getLogs({ address: CONTRACTS.LENDING_POOL, fromBlock: DEPLOYMENT_BLOCK, toBlock: "latest", topics: [ethers.id(signature), topicIndex === 1 ? userTopic : null] })
+      ));
+      const rows = (await Promise.all(logs.flat().map(async (log) => {
+        const parsed = pool.interface.parseLog(log);
+        if (!parsed) return [];
+        const assetAddress = String(parsed.args.asset);
+        const token = assetAddress.toLowerCase() === CONTRACTS.USDC.toLowerCase() ? "USDC" : assetAddress.toLowerCase() === CONTRACTS.WETH.toLowerCase() ? "WETH" : assetAddress.slice(0, 8);
+        const decimals = token === "USDC" ? USDC_DECIMALS : WETH_DECIMALS;
+        const block = await provider.getBlock(log.blockNumber);
+        return [{ hash: log.transactionHash, type: parsed.name, asset: token, amount: ethers.formatUnits(parsed.args.amount, decimals), block: log.blockNumber, timestamp: block?.timestamp ?? 0 }];
+      }))).flat().sort((a, b) => b.block - a.block).slice(0, 50);
+      setActivity(rows);
+    } catch (error) {
+      console.warn("Could not load on-chain activity", error);
+      setActivity([]);
+    }
+  }
+
   async function transact(
     action: "supply" | "withdraw" | "borrow" | "repay" | "depositCollateral" | "withdrawCollateral"
   ) {
+    if (!NETWORK_CONFIGURED) {
+      setMessage("This network has no contract addresses configured. Set the VITE_*_ADDRESS values and reload.");
+      return;
+    }
     if (!account || !amount || Number(amount) <= 0) {
       setMessage("Enter a valid amount.");
       return;
@@ -182,13 +228,15 @@ function App() {
 
       const parsedAmount = ethers.parseUnits(amount, decimals);
 
-      if (action === "supply" || action === "depositCollateral") {
-        setMessage("Approving token...");
-        const approval = await token.approve(
-          CONTRACTS.LENDING_POOL,
-          parsedAmount
-        );
-        await approval.wait();
+      if (["supply", "depositCollateral", "repay"].includes(action)) {
+        const allowance: bigint = await token.allowance(account, CONTRACTS.LENDING_POOL);
+        if (allowance < parsedAmount) {
+          setMessage(`Approve ${asset} in MetaMask…`);
+          const approval = await token.approve(CONTRACTS.LENDING_POOL, parsedAmount);
+          setMessage("Waiting for approval confirmation…");
+          const approvalReceipt = await approval.wait();
+          if (!approvalReceipt || approvalReceipt.status !== 1) throw new Error("Token approval failed or was reverted. No protocol action was sent.");
+        }
       }
 
       let tx;
@@ -207,12 +255,6 @@ function App() {
           break;
 
         case "repay":
-          const repayApproval = await token.approve(
-            CONTRACTS.LENDING_POOL,
-            parsedAmount
-          );
-          await repayApproval.wait();
-
           tx = await pool.repay(tokenAddress, parsedAmount);
           break;
 
@@ -231,25 +273,30 @@ function App() {
           break;
       }
 
-      setMessage("Waiting for transaction confirmation...");
-      await tx.wait();
+      setMessage("Confirm the transaction in MetaMask…");
+      const receipt = await tx.wait();
+      if (!receipt || receipt.status !== 1) throw new Error("Transaction reverted. Your wallet should show the failed transaction details.");
 
       setMessage("Transaction successful!");
       setAmount("");
 
       await refreshData(account);
+      await loadActivity(account);
     } catch (err: any) {
       console.error(err);
 
-      setMessage(
-        err?.reason ||
-        err?.shortMessage ||
-        err?.message ||
-        "Transaction failed."
-      );
+      const code = err?.code;
+      setMessage(code === 4001
+        ? "Transaction rejected in MetaMask."
+        : err?.reason || err?.shortMessage || err?.info?.error?.message || err?.message || "Transaction failed. Check the network, token balance, allowance, and pool liquidity.");
     } finally {
       setBusy(false);
     }
+  }
+
+  function disconnectWallet() {
+    setAccount("");
+    setMessage("Wallet disconnected from this app.");
   }
 
   useEffect(() => {
@@ -267,15 +314,15 @@ function App() {
       setChainId(parseInt(chain, 16));
     };
 
-    window.ethereum.on("accountsChanged", handleAccounts);
-    window.ethereum.on("chainChanged", handleChain);
+    window.ethereum.on?.("accountsChanged", handleAccounts);
+    window.ethereum.on?.("chainChanged", handleChain);
 
     return () => {
-      window.ethereum?.removeListener(
+      window.ethereum?.removeListener?.(
         "accountsChanged",
         handleAccounts
       );
-      window.ethereum?.removeListener(
+      window.ethereum?.removeListener?.(
         "chainChanged",
         handleChain
       );
@@ -285,6 +332,7 @@ function App() {
   useEffect(() => {
     if (account && correctNetwork) {
       refreshData(account);
+      loadActivity(account);
     }
   }, [account, chainId]);
 
@@ -297,9 +345,10 @@ function App() {
     Markets: "Explore the assets available in Mini Aave.",
     "Supply & Borrow": "Manage deposits, collateral and debt.",
     Portfolio: "Review your wallet and protocol positions.",
+    Transactions: "On-chain activity recorded by the lending pool.",
   };
 
-  const navItems = ["Overview", "Markets", "Supply & Borrow", "Portfolio"];
+  const navItems = ["Overview", "Markets", "Supply & Borrow", "Portfolio", "Transactions"];
 
   const renderManagePanel = () => <section className="manage-section">
     <div className="section-heading"><div><h2>Manage assets</h2><p>Supply, withdraw, borrow or repay</p></div></div>
@@ -320,21 +369,24 @@ function App() {
         <div className="brand"><div className="brand-mark">M</div><div><strong>MINI AAVE</strong><small>MARKETS</small></div></div>
         <div className="sidebar-label">PROTOCOL</div>
         <nav>{navItems.map(item => <button key={item} className={`nav-link ${activePage === item ? 'active' : ''}`} onClick={() => setActivePage(item)}><span className="nav-symbol">{item === 'Overview' ? '◈' : item === 'Markets' ? '⌁' : item === 'Supply & Borrow' ? '↗' : '▤'}</span>{item}</button>)}</nav>
-        <div className="sidebar-bottom"><div className="network-card"><span className="online-dot" /><div><strong>Anvil Network</strong><small>Chain ID 31337</small></div></div><div className="sidebar-note">MINI AAVE <span>v1.0</span></div></div>
+        <div className="sidebar-bottom"><div className="network-card"><span className="online-dot" /><div><strong>{CHAIN_NAME}</strong><small>Chain ID {CHAIN_ID}</small></div></div><div className="sidebar-note">MINI AAVE <span>v1.0</span></div></div>
       </aside>
       <div className="main-area">
-        <header className="topbar"><div className="topbar-title"><span>{activePage}</span><small>{pageDescription[activePage]}</small></div><div className="top-actions"><div className="network-pill"><span className="online-dot" /> Anvil Local</div><button className="wallet-button" onClick={connectWallet}>{connected ? shortAddress : 'Connect wallet'}<span className="wallet-glyph">⌁</span></button></div></header>
+        <header className="topbar"><div className="topbar-title"><span>{activePage}</span><small>{pageDescription[activePage]}</small></div><div className="top-actions"><div className="network-pill"><span className="online-dot" /> {CHAIN_NAME}</div><button className="wallet-button" onClick={connected ? disconnectWallet : connectWallet}>{connected ? shortAddress : 'Connect wallet'}<span className="wallet-glyph">⌁</span></button></div></header>
         <main className="page-content">
           <section className="welcome-row"><div><div className="eyebrow">MINI AAVE</div><h1>{activePage}</h1><p>{pageDescription[activePage]}</p></div><button className="refresh-button" onClick={() => connected && refreshData(account)}>↻ Refresh</button></section>
           {!connected && <section className="connect-panel"><div className="connect-icon">⌁</div><h2>Connect your wallet</h2><p>Connect MetaMask to view your balances and interact with the markets.</p><button className="primary-button" onClick={connectWallet}>Connect wallet</button></section>}
-          {connected && !correctNetwork && <section className="connect-panel warning"><h2>Switch network</h2><p>Connect to Anvil Local (Chain ID 31337) to continue.</p><button className="primary-button" onClick={ensureAnvilNetwork}>Switch to Anvil</button></section>}
-          {connected && correctNetwork && activePage === 'Overview' && <>
+          {connected && !NETWORK_CONFIGURED && <section className="connect-panel warning"><h2>Network configuration incomplete</h2><p>Set all contract addresses for chain {CHAIN_ID} in the frontend environment before interacting.</p></section>}
+          {connected && !correctNetwork && <section className="connect-panel warning"><h2>Switch network</h2><p>Connect to {CHAIN_NAME} (Chain ID {CHAIN_ID}) to continue.</p><button className="primary-button" onClick={() => ensureConfiguredNetwork().catch((error) => setMessage(error?.shortMessage || error?.message || "Network switch failed."))}>Switch network</button></section>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Overview' && <>
             <section className="stats-grid"><article className="stat-card featured"><div className="stat-top"><span>Wallet balance</span><span className="stat-icon">◈</span></div><h2>{Number(usdcBalance).toLocaleString(undefined, { maximumFractionDigits: 2 })} <small>USDC</small></h2><div className="stat-foot">Available in wallet</div></article><article className="stat-card"><div className="stat-top"><span>WETH balance</span><span className="stat-icon eth">Ξ</span></div><h2>{Number(wethBalance).toFixed(4)} <small>WETH</small></h2><div className="stat-foot">Available in wallet</div></article><article className="stat-card"><div className="stat-top"><span>Health factor</span><span className="stat-icon">⌁</span></div><h2 className="health-value">{healthFactor === '∞' ? '∞' : Number(healthFactor) > 0 ? Number(healthFactor).toFixed(3) : healthFactor}</h2><div className="stat-foot">{healthFactor === '∞' ? 'No outstanding debt' : 'Collateral risk indicator'}</div></article></section>
             {renderPositions()}{renderManagePanel()}
           </>}
-          {connected && correctNetwork && activePage === 'Markets' && <section className="positions-section"><div className="section-heading"><div><h2>Available markets</h2><p>Assets currently supported by the protocol</p></div></div><div className="position-grid"><article className="position-card"><div className="token-heading"><div className="token-icon usdc-icon">$</div><div><strong>USD Coin</strong><small>USDC · 6 decimals</small></div></div><div className="position-row"><span>Your wallet balance</span><strong>{Number(usdcBalance).toFixed(2)} USDC</strong></div><div className="position-row"><span>Your supplied</span><strong>{Number(suppliedUSDC).toFixed(2)} USDC</strong></div><button className="primary-button market-action" onClick={() => { setAsset('USDC'); setActivePage('Supply & Borrow') }}>Manage USDC</button></article><article className="position-card"><div className="token-heading"><div className="token-icon weth-icon">Ξ</div><div><strong>Wrapped Ether</strong><small>WETH · 18 decimals</small></div></div><div className="position-row"><span>Your wallet balance</span><strong>{Number(wethBalance).toFixed(4)} WETH</strong></div><div className="position-row"><span>Supplied</span><strong>{Number(suppliedWETH).toFixed(4)} WETH</strong></div><div className="position-row"><span>Collateral</span><strong>{Number(collateralWETH).toFixed(4)} WETH</strong></div><button className="primary-button market-action" onClick={() => { setAsset('WETH'); setActivePage('Supply & Borrow') }}>Manage WETH</button></article></div></section>}
-          {connected && correctNetwork && activePage === 'Supply & Borrow' && <>{renderPositions()}{renderManagePanel()}</>}
-          {connected && correctNetwork && activePage === 'Portfolio' && <><section className="stats-grid"><article className="stat-card featured"><div className="stat-top"><span>USDC supplied</span></div><h2>{Number(suppliedUSDC).toFixed(2)} <small>USDC</small></h2></article><article className="stat-card"><div className="stat-top"><span>WETH supplied</span></div><h2>{Number(suppliedWETH).toFixed(4)} <small>WETH</small></h2></article><article className="stat-card"><div className="stat-top"><span>WETH collateral</span></div><h2>{Number(collateralWETH).toFixed(4)} <small>WETH</small></h2></article></section>{renderPositions()}<section className="position-card"><div className="section-heading"><div><h2>Risk overview</h2><p>Health factor</p></div></div><h2 className="health-value">{healthFactor === '∞' ? '∞' : Number(healthFactor) > 0 ? Number(healthFactor).toFixed(3) : healthFactor}</h2><p className="stat-foot">{healthFactor === '∞' ? 'No outstanding debt recorded' : 'Monitor this value as you borrow against collateral.'}</p></section></>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Markets' && <section className="positions-section"><div className="section-heading"><div><h2>Available markets</h2><p>Assets currently supported by the protocol</p></div></div><div className="position-grid"><article className="position-card"><div className="token-heading"><div className="token-icon usdc-icon">$</div><div><strong>USD Coin</strong><small>USDC · 6 decimals</small></div></div><div className="position-row"><span>Your wallet balance</span><strong>{Number(usdcBalance).toFixed(2)} USDC</strong></div><div className="position-row"><span>Your supplied</span><strong>{Number(suppliedUSDC).toFixed(2)} USDC</strong></div><button className="primary-button market-action" onClick={() => { setAsset('USDC'); setActivePage('Supply & Borrow') }}>Manage USDC</button></article><article className="position-card"><div className="token-heading"><div className="token-icon weth-icon">Ξ</div><div><strong>Wrapped Ether</strong><small>WETH · 18 decimals</small></div></div><div className="position-row"><span>Your wallet balance</span><strong>{Number(wethBalance).toFixed(4)} WETH</strong></div><div className="position-row"><span>Supplied</span><strong>{Number(suppliedWETH).toFixed(4)} WETH</strong></div><div className="position-row"><span>Collateral</span><strong>{Number(collateralWETH).toFixed(4)} WETH</strong></div><button className="primary-button market-action" onClick={() => { setAsset('WETH'); setActivePage('Supply & Borrow') }}>Manage WETH</button></article></div></section>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Supply & Borrow' && <>{renderPositions()}{renderManagePanel()}</>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <><section className="stats-grid"><article className="stat-card featured"><div className="stat-top"><span>USDC supplied</span></div><h2>{Number(suppliedUSDC).toFixed(2)} <small>USDC</small></h2></article><article className="stat-card"><div className="stat-top"><span>WETH supplied</span></div><h2>{Number(suppliedWETH).toFixed(4)} <small>WETH</small></h2></article><article className="stat-card"><div className="stat-top"><span>WETH collateral</span></div><h2>{Number(collateralWETH).toFixed(4)} <small>WETH</small></h2></article></section>{renderPositions()}<section className="position-card"><div className="section-heading"><div><h2>Risk overview</h2><p>Health factor</p></div></div><h2 className="health-value">{healthFactor === '∞' ? '∞' : Number(healthFactor) > 0 ? Number(healthFactor).toFixed(3) : healthFactor}</h2><p className="stat-foot">{healthFactor === '∞' ? 'No outstanding debt recorded' : 'Monitor this value as you borrow against collateral.'}</p></section></>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Transactions' && <section className="positions-section"><div className="section-heading"><div><h2>On-chain activity</h2><p>Pool events for this wallet, read directly from the configured chain.</p></div></div><div className="action-panel activity-table-wrap"><table className="activity-table"><thead><tr><th>Action</th><th>Asset</th><th>Amount</th><th>Time</th><th>Transaction</th></tr></thead><tbody>{activity.map((row) => <tr key={`${row.hash}-${row.type}`}><td>{row.type.replace("Collateral", "Collateral ")}</td><td>{row.asset}</td><td>{Number(row.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })}</td><td>{row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : `Block ${row.block}`}</td><td>{EXPLORER_URL ? <a href={`${EXPLORER_URL}/tx/${row.hash}`} target="_blank" rel="noreferrer">{row.hash.slice(0, 8)}…</a> : <span title={row.hash}>{row.hash.slice(0, 8)}…</span>}</td></tr>)}</tbody></table>{activity.length === 0 && <p className="stat-foot">No matching pool transactions were found. Set VITE_DEPLOYMENT_BLOCK if your RPC limits historical log queries.</p>}</div></section>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <section className="position-card"><div className="section-heading"><div><h2>Borrowing capacity</h2><p>Calculated by the pool using configured oracle prices.</p></div></div><div className="position-row"><span>Debt value</span><strong>${Number(debtUsd).toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></div><div className="position-row"><span>Total capacity</span><strong>${Number(capacityUsd).toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></div><div className="position-row"><span>Available to borrow</span><strong>${Number(availableBorrowUsd).toLocaleString(undefined, { maximumFractionDigits: 2 })}</strong></div><p className="stat-foot">Health factor: {healthFactor}. Positions below 1.0 may be liquidated.</p></section>}
           {message && <div className="status-message"><span className={busy ? 'loading-dot' : ''} />{message}</div>}
           <footer className="footer"><span>MINI AAVE</span><span>USDC / WETH</span></footer>
         </main>
