@@ -678,6 +678,58 @@ contract LendingPoolTest is Test {
         assertEq(pool.getUserBorrow(alice, address(usdc)), aliceExpected);
     }
 
+    function testSecondBorrowerAccruesAtFullRateFromItsBorrowTime() public {
+        vm.prank(alice);
+        pool.supply(address(usdc), 2_000 * 10 ** 6);
+
+        uint256 borrowerAPrincipal = 600 * 10 ** 6;
+        uint256 borrowerBPrincipal = 300 * 10 ** 6;
+        vm.prank(bob);
+        pool.borrow(address(usdc), borrowerAPrincipal);
+
+        uint256 firstBorrowTime = block.timestamp;
+        vm.warp(firstBorrowTime + 365 days / 2);
+
+        // The reserve index is already nonzero when B enters, while A still
+        // has debt. B must not inherit the index's earlier elapsed time.
+        vm.prank(alice);
+        pool.borrow(address(usdc), borrowerBPrincipal);
+
+        uint256 secondBorrowTime = block.timestamp;
+        vm.warp(secondBorrowTime + 365 days / 2);
+
+        uint256 borrowerAExpected = borrowerAPrincipal + _expectedInterest(borrowerAPrincipal, 365 days);
+        uint256 borrowerBExpected = borrowerBPrincipal + _expectedInterest(borrowerBPrincipal, 365 days / 2);
+
+        assertEq(pool.getUserBorrow(bob, address(usdc)), borrowerAExpected);
+        assertEq(pool.getUserBorrow(alice, address(usdc)), borrowerBExpected);
+        assertEq(pool.getTotalBorrowed(address(usdc)), borrowerAExpected + borrowerBExpected);
+    }
+
+    function testPartialRepaymentKeepsOnlyRemainingPrincipalInterestBearing() public {
+        vm.prank(alice);
+        pool.supply(address(usdc), 1_000 * 10 ** 6);
+
+        uint256 p = 400 * 10 ** 6;
+        vm.prank(bob);
+        pool.borrow(address(usdc), p);
+        uint256 t0 = block.timestamp;
+
+        vm.warp(t0 + 365 days / 2);
+        uint256 firstInterest = _expectedInterest(p, 365 days / 2);
+        usdc.mint(bob, firstInterest);
+        vm.prank(bob);
+        usdc.approve(address(pool), type(uint256).max);
+        vm.prank(bob);
+        pool.repay(address(usdc), firstInterest);
+
+        assertEq(pool.principal(address(usdc), bob), p);
+        assertEq(pool.accruedInterest(address(usdc), bob), 0);
+
+        vm.warp(t0 + 365 days);
+        assertEq(pool.getUserBorrow(bob, address(usdc)), p + _expectedInterest(p, 365 days / 2));
+    }
+
     // ── Multiple assets accrue interest independently ─
 
     function testInterestOnMultipleAssetsIndependently() public {
@@ -942,6 +994,8 @@ contract LendingPoolTest is Test {
         assertEq(pool.principal(address(usdc), bob), 0);
         assertEq(pool.accruedInterest(address(usdc), bob), 0);
         assertEq(pool.lastAccrualTimestamp(address(usdc), bob), 0);
+        assertEq(pool.borrowShares(address(usdc), bob), 0);
+        assertEq(pool.getTotalBorrowed(address(usdc)), 0);
 
         // ── Second borrow (fresh start) ──
         uint256 p2 = 200 * 10 ** 6;

@@ -5,13 +5,13 @@ MINI AAVE is a non-upgradeable EVM lending pool with mock USDC/WETH markets and 
 ## Implemented
 
 - ERC-20 supply, withdrawal, collateral deposit/withdrawal, borrow, repayment and liquidation.
-- Reserve-level supply and borrow shares with indexes. Borrow interest accrues at the rate observed for each reserve interval; lender yield receives the reserve-factor-adjusted portion. Rates use a kinked utilization curve.
+- Reserve-level supply shares and a cumulative simple-rate borrow index with per-borrower checkpoints. Borrow interest accrues on principal at the rate observed for each reserve interval, independent of when each borrower entered; accrued interest does not compound. Lender yield receives the reserve-factor-adjusted portion. Rates use a kinked utilization curve.
 - Live reserve totals, utilization, supply and borrow rates, borrowing capacity, health factor, collateral thresholds and liquidation bonus.
 - OpenZeppelin `SafeERC20`, ownership and reentrancy protections. Non-standard transfer-fee tokens are rejected through exact balance-delta checks.
 - Owner-managed manual 8-decimal test prices plus validated Chainlink AggregatorV3 feeds with positive-answer, round and freshness checks.
 - React/TypeScript/Vite UI with wallet and chain checks, approval reuse, transaction feedback, market snapshots, portfolio values and pool event history.
 
-Interest rates exposed as APY by the pool are simple annualized rates (APR-style); interest is not continuously compounded. The charts show current on-chain snapshots only. Historical time series are not indexed or fabricated. Mock token names and manually configured prices are test data.
+The UI displays simple annualized APR (interest does not compound). Legacy `getBorrowAPY` and `getSupplyAPY` contract methods remain for ABI compatibility but return the same simple APR values. The charts show current on-chain snapshots only. Historical time series are not indexed or fabricated. Mock token names and manually configured prices are test data.
 
 ## Architecture
 
@@ -60,7 +60,7 @@ Frontend settings (`frontend/.env.local`):
 | Variable | Purpose |
 | --- | --- |
 | `VITE_CHAIN_ID`, `VITE_CHAIN_NAME` | Required target network identity |
-| `VITE_RPC_URL` | Public RPC used for read-only provider fallback |
+| `VITE_RPC_URL` | Read-only RPC used to fetch market, portfolio and event data |
 | `VITE_EXPLORER_URL` | Optional transaction links |
 | `VITE_DEPLOYMENT_BLOCK` | Start block for pool event history; set to deployment block to reduce RPC range |
 | `VITE_USDC_ADDRESS`, `VITE_WETH_ADDRESS` | Deployed test token addresses |

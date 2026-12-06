@@ -12,6 +12,11 @@ contract InterestRateModelTest is Test {
     LendingPool internal pool;
     address internal supplier = address(0xA11CE);
     address internal borrower = address(0xB0B);
+    address internal laterBorrower = address(0xCAFE);
+
+    function _interestAtRate(uint256 principal_, uint256 rateBps, uint256 elapsed) internal pure returns (uint256) {
+        return principal_ * rateBps * elapsed / (10_000 * 365 days);
+    }
 
     function setUp() public {
         usdc = new MockUSDC();
@@ -58,6 +63,8 @@ contract InterestRateModelTest is Test {
         pool.borrow(address(usdc), 500e6);
 
         // At 50% utilization: 7% borrow APR × 50% × 90% supplier share = 3.15%.
+        assertEq(pool.getBorrowAPR(address(usdc)), pool.getBorrowAPY(address(usdc)));
+        assertEq(pool.getSupplyAPR(address(usdc)), pool.getSupplyAPY(address(usdc)));
         assertEq(pool.getBorrowAPY(address(usdc)), 7e16);
         assertEq(pool.getSupplyAPY(address(usdc)), 315e14);
     }
@@ -71,6 +78,40 @@ contract InterestRateModelTest is Test {
         assertGt(pool.getUserSupply(supplier, address(usdc)), 1_000e6);
         assertEq(pool.getTotalBorrowed(address(usdc)), pool.getUserBorrow(borrower, address(usdc)));
         assertEq(pool.getTotalSupplied(address(usdc)), pool.getUserSupply(supplier, address(usdc)));
+    }
+
+    function testLaterBorrowerGetsCurrentDynamicRateWithoutOldIndexDilution() public {
+        pool.setInterestRateModel(200, 800, 5_000, 8_000, 0);
+        uint256 borrowerAPrincipal = 500e6;
+        uint256 borrowerBPrincipal = 100e6;
+        uint256 halfYear = 365 days / 2;
+
+        vm.prank(borrower);
+        pool.borrow(address(usdc), borrowerAPrincipal);
+        uint256 firstRate = pool.getBorrowRateBps(address(usdc));
+        assertEq(firstRate, 700);
+        uint256 firstTime = block.timestamp;
+        vm.warp(firstTime + halfYear);
+
+        weth.mint(laterBorrower, 2 ether);
+        vm.startPrank(laterBorrower);
+        weth.approve(address(pool), type(uint256).max);
+        pool.depositCollateral(address(weth), 2 ether);
+        vm.stopPrank();
+
+        vm.prank(laterBorrower);
+        pool.borrow(address(usdc), borrowerBPrincipal);
+        uint256 secondRate = pool.getBorrowRateBps(address(usdc));
+        assertGt(secondRate, firstRate);
+        uint256 secondTime = block.timestamp;
+        vm.warp(secondTime + halfYear);
+
+        uint256 borrowerAExpected = borrowerAPrincipal + _interestAtRate(borrowerAPrincipal, firstRate, halfYear)
+            + _interestAtRate(borrowerAPrincipal, secondRate, halfYear);
+        uint256 borrowerBExpected = borrowerBPrincipal + _interestAtRate(borrowerBPrincipal, secondRate, halfYear);
+        assertEq(pool.getUserBorrow(borrower, address(usdc)), borrowerAExpected);
+        assertEq(pool.getUserBorrow(laterBorrower, address(usdc)), borrowerBExpected);
+        assertEq(pool.getTotalBorrowed(address(usdc)), borrowerAExpected + borrowerBExpected);
     }
 
     function testOwnerCanSetLegacyFlatRateModelButCannotSetUnsafeParameters() public {

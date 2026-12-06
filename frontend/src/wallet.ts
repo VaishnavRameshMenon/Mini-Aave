@@ -28,6 +28,13 @@ export async function getBrowserProvider() {
   return new ethers.BrowserProvider(window.ethereum);
 }
 
+/** Read from the configured chain RPC so public market data does not depend on
+ * MetaMask being installed or pointed at the target chain. Writes still use
+ * the injected wallet provider and are chain-checked before submission. */
+export function getReadProvider() {
+  return new ethers.JsonRpcProvider(RPC_URL);
+}
+
 export async function getSigner() {
   return (await getBrowserProvider()).getSigner();
 }

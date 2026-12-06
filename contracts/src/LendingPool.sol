@@ -31,6 +31,8 @@ contract LendingPool is Ownable, ReentrancyGuard {
         uint256 totalSupplied;
         uint256 totalBorrowed;
         uint256 totalSupplyShares;
+        // Despite the legacy ABI name, this is principal denominated in token
+        // base units; reserve borrowIndex is a cumulative simple-rate index.
         uint256 totalBorrowShares;
         uint256 supplyIndex;
         uint256 borrowIndex;
@@ -41,14 +43,16 @@ contract LendingPool is Ownable, ReentrancyGuard {
     mapping(address => Reserve) public reserves;
     address[] public supportedAssets;
 
-    // Kept in the ABI for integrations that used these diagnostics. Debt is
-    // represented by shares and the reserve borrow index; these are synced on
-    // borrower actions and are not the source of truth for live debt.
+    // principal and accruedInterest remain separate so accrued interest never
+    // becomes part of the interest-bearing base.
     mapping(address => mapping(address => uint256)) public principal;
     mapping(address => mapping(address => uint256)) public accruedInterest;
     mapping(address => mapping(address => uint256)) public lastAccrualTimestamp;
     mapping(address => mapping(address => uint256)) private _supplyShares;
+    // Borrow shares are principal units (in the asset's smallest denomination).
+    // A cumulative simple-rate checkpoint accrues interest only on principal.
     mapping(address => mapping(address => uint256)) public borrowShares;
+    mapping(address => mapping(address => uint256)) private _borrowRateCheckpoint;
     mapping(address => mapping(address => uint256)) public collateralBalance;
     mapping(address => uint256) public totalCollateral;
     mapping(address => uint256) public ltvBps;
@@ -112,7 +116,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
             totalSupplyShares: 0,
             totalBorrowShares: 0,
             supplyIndex: INDEX_SCALE,
-            borrowIndex: INDEX_SCALE,
+            borrowIndex: 0,
             lastUpdateTimestamp: block.timestamp,
             currentBorrowRateBps: baseBorrowRateBps
         });
@@ -159,13 +163,19 @@ contract LendingPool is Ownable, ReentrancyGuard {
         return Math.mulDiv(Math.mulDiv(borrowRate, utilization, BPS_DENOMINATOR), BPS_DENOMINATOR - reserveFactorBps, BPS_DENOMINATOR);
     }
 
-    function getBorrowAPY(address asset) external view returns (uint256) {
+    /// @notice Simple annualized borrow rate. Debt accrues without compounding.
+    function getBorrowAPR(address asset) public view returns (uint256) {
         return Math.mulDiv(getBorrowRateBps(asset), INDEX_SCALE, BPS_DENOMINATOR);
     }
 
-    function getSupplyAPY(address asset) external view returns (uint256) {
+    /// @notice Simple annualized supplier rate, net of the reserve factor.
+    function getSupplyAPR(address asset) public view returns (uint256) {
         return Math.mulDiv(getSupplyRateBps(asset), INDEX_SCALE, BPS_DENOMINATOR);
     }
+
+    /// @dev Compatibility aliases. These return simple APR, not compounded APY.
+    function getBorrowAPY(address asset) external view returns (uint256) { return getBorrowAPR(asset); }
+    function getSupplyAPY(address asset) external view returns (uint256) { return getSupplyAPR(asset); }
 
     function _borrowRateBps(address, uint256 debt, uint256 supply) internal view returns (uint256) {
         uint256 utilization = supply == 0 ? 0 : Math.mulDiv(debt, BPS_DENOMINATOR, supply);
@@ -197,7 +207,9 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     function _previewTotalBorrowed(address asset) internal view returns (uint256) {
         Reserve storage r = reserves[asset];
-        return Math.mulDiv(r.totalBorrowShares, _previewBorrowIndex(asset), INDEX_SCALE);
+        uint256 currentRateIndex = _previewBorrowIndex(asset);
+        uint256 unmaterializedInterest = Math.mulDiv(r.totalBorrowShares, currentRateIndex - r.borrowIndex, INDEX_SCALE);
+        return r.totalBorrowed + unmaterializedInterest;
     }
 
     function _previewTotalSupplied(address asset) internal view returns (uint256) {
@@ -220,7 +232,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
                 uint256 supplierInterest = Math.mulDiv(debtInterest, BPS_DENOMINATOR - reserveFactorBps, BPS_DENOMINATOR);
                 r.supplyIndex += Math.mulDiv(supplierInterest, INDEX_SCALE, r.totalSupplyShares);
             }
-            r.totalBorrowed = Math.mulDiv(r.totalBorrowShares, r.borrowIndex, INDEX_SCALE);
+            r.totalBorrowed += debtInterest;
             r.totalSupplied = Math.mulDiv(r.totalSupplyShares, r.supplyIndex, INDEX_SCALE);
             r.lastUpdateTimestamp = block.timestamp;
         }
@@ -228,10 +240,26 @@ contract LendingPool is Ownable, ReentrancyGuard {
     }
 
     function _syncBorrower(address asset, address user) internal returns (uint256 debt) {
-        debt = Math.mulDiv(borrowShares[asset][user], reserves[asset].borrowIndex, INDEX_SCALE);
-        uint256 recorded = principal[asset][user] + accruedInterest[asset][user];
-        if (debt > recorded) accruedInterest[asset][user] += debt - recorded;
+        uint256 currentRateIndex = reserves[asset].borrowIndex;
+        uint256 checkpoint = _borrowRateCheckpoint[asset][user];
+        uint256 userPrincipal = principal[asset][user];
+        if (userPrincipal > 0 && currentRateIndex > checkpoint) {
+            accruedInterest[asset][user] += Math.mulDiv(userPrincipal, currentRateIndex - checkpoint, INDEX_SCALE);
+        }
+        _borrowRateCheckpoint[asset][user] = currentRateIndex;
+        debt = userPrincipal + accruedInterest[asset][user];
         lastAccrualTimestamp[asset][user] = debt == 0 ? 0 : block.timestamp;
+    }
+
+    function _reduceReserveDebt(address asset, uint256 repaid, uint256 principalPaid) internal {
+        Reserve storage r = reserves[asset];
+        r.totalBorrowShares -= principalPaid;
+        uint256 remainingPrincipal = r.totalBorrowShares;
+        r.totalBorrowed = repaid >= r.totalBorrowed ? remainingPrincipal : r.totalBorrowed - repaid;
+        // Independent integer rounding can leave aggregate interest a few
+        // base units below a borrower's settled amount; never erase other
+        // borrowers' principal to absorb that rounding dust.
+        if (r.totalBorrowed < remainingPrincipal) r.totalBorrowed = remainingPrincipal;
     }
 
     function _safeTransferFromExact(address asset, address from, uint256 amount) internal {
@@ -362,11 +390,10 @@ contract LendingPool is Ownable, ReentrancyGuard {
         uint256 newBorrowUSD = _valueInUSD(asset, amount);
         require(existingDebtUSD + newBorrowUSD <= _userBorrowCapacityUSD(msg.sender), "Exceeds borrowing capacity");
         uint256 currentDebt = _syncBorrower(asset, msg.sender);
-        uint256 newShares = Math.mulDiv(amount, INDEX_SCALE, reserves[asset].borrowIndex, Math.Rounding.Ceil);
-        borrowShares[asset][msg.sender] += newShares;
-        reserves[asset].totalBorrowShares += newShares;
         principal[asset][msg.sender] += amount;
-        reserves[asset].totalBorrowed = Math.mulDiv(reserves[asset].totalBorrowShares, reserves[asset].borrowIndex, INDEX_SCALE);
+        borrowShares[asset][msg.sender] += amount;
+        reserves[asset].totalBorrowShares += amount;
+        reserves[asset].totalBorrowed += amount;
         reserves[asset].currentBorrowRateBps = _borrowRateBps(asset, reserves[asset].totalBorrowed, reserves[asset].totalSupplied);
         if (currentDebt == 0) lastAccrualTimestamp[asset][msg.sender] = block.timestamp;
         _safeTransferExact(asset, msg.sender, amount);
@@ -381,27 +408,23 @@ contract LendingPool is Ownable, ReentrancyGuard {
         require(totalDebt > 0, "No outstanding debt");
         uint256 repayAmount = amount > totalDebt ? totalDebt : amount;
         uint256 interestDue = accruedInterest[asset][msg.sender];
+        uint256 principalPaid;
         if (repayAmount >= interestDue) {
+            principalPaid = repayAmount - interestDue;
             accruedInterest[asset][msg.sender] = 0;
-            principal[asset][msg.sender] -= repayAmount - interestDue;
+            principal[asset][msg.sender] -= principalPaid;
         } else {
             accruedInterest[asset][msg.sender] = interestDue - repayAmount;
         }
         uint256 remainingDebt = totalDebt - repayAmount;
-        uint256 oldShares = borrowShares[asset][msg.sender];
-        uint256 remainingShares = remainingDebt == 0 ? 0 : Math.mulDiv(remainingDebt, INDEX_SCALE, reserves[asset].borrowIndex, Math.Rounding.Ceil);
-        borrowShares[asset][msg.sender] = remainingShares;
-        reserves[asset].totalBorrowShares = reserves[asset].totalBorrowShares - oldShares + remainingShares;
-        reserves[asset].totalBorrowed = Math.mulDiv(reserves[asset].totalBorrowShares, reserves[asset].borrowIndex, INDEX_SCALE);
-        // No outstanding shares depend on the old index. Resetting it here
-        // gives the next borrower a clean accrual baseline instead of making
-        // their debt growth relative to interest accrued by earlier loans.
-        if (reserves[asset].totalBorrowShares == 0) reserves[asset].borrowIndex = INDEX_SCALE;
+        borrowShares[asset][msg.sender] -= principalPaid;
+        _reduceReserveDebt(asset, repayAmount, principalPaid);
         reserves[asset].currentBorrowRateBps = _borrowRateBps(asset, reserves[asset].totalBorrowed, reserves[asset].totalSupplied);
         if (remainingDebt == 0) {
             principal[asset][msg.sender] = 0;
             accruedInterest[asset][msg.sender] = 0;
             lastAccrualTimestamp[asset][msg.sender] = 0;
+            _borrowRateCheckpoint[asset][msg.sender] = reserves[asset].borrowIndex;
         }
         _safeTransferFromExact(asset, msg.sender, repayAmount);
         emit Repaid(msg.sender, asset, repayAmount);
@@ -444,22 +467,21 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     function _reduceDebtAfterLiquidation(address asset, address borrower, uint256 debt, uint256 repaid) internal {
         uint256 interestDue = accruedInterest[asset][borrower];
+        uint256 principalPaid;
         if (repaid >= interestDue) {
+            principalPaid = repaid - interestDue;
             accruedInterest[asset][borrower] = 0;
-            principal[asset][borrower] -= repaid - interestDue;
+            principal[asset][borrower] -= principalPaid;
         } else accruedInterest[asset][borrower] = interestDue - repaid;
         uint256 remainingDebt = debt - repaid;
-        uint256 oldShares = borrowShares[asset][borrower];
-        uint256 remainingShares = remainingDebt == 0 ? 0 : Math.mulDiv(remainingDebt, INDEX_SCALE, reserves[asset].borrowIndex, Math.Rounding.Ceil);
-        borrowShares[asset][borrower] = remainingShares;
-        reserves[asset].totalBorrowShares = reserves[asset].totalBorrowShares - oldShares + remainingShares;
-        reserves[asset].totalBorrowed = Math.mulDiv(reserves[asset].totalBorrowShares, reserves[asset].borrowIndex, INDEX_SCALE);
-        if (reserves[asset].totalBorrowShares == 0) reserves[asset].borrowIndex = INDEX_SCALE;
+        borrowShares[asset][borrower] -= principalPaid;
+        _reduceReserveDebt(asset, repaid, principalPaid);
         reserves[asset].currentBorrowRateBps = _borrowRateBps(asset, reserves[asset].totalBorrowed, reserves[asset].totalSupplied);
         if (remainingDebt == 0) {
             principal[asset][borrower] = 0;
             accruedInterest[asset][borrower] = 0;
             lastAccrualTimestamp[asset][borrower] = 0;
+            _borrowRateCheckpoint[asset][borrower] = reserves[asset].borrowIndex;
         }
     }
 
@@ -474,7 +496,13 @@ contract LendingPool is Ownable, ReentrancyGuard {
     function getUserSupply(address user, address asset) external view returns (uint256) { return suppliedBalance(asset, user); }
     function getTotalSupplied(address asset) external view returns (uint256) { return _previewTotalSupplied(asset); }
     function _currentDebt(address asset, address user) internal view returns (uint256) {
-        return Math.mulDiv(borrowShares[asset][user], _previewBorrowIndex(asset), INDEX_SCALE);
+        uint256 userPrincipal = principal[asset][user];
+        uint256 currentRateIndex = _previewBorrowIndex(asset);
+        uint256 checkpoint = _borrowRateCheckpoint[asset][user];
+        uint256 unmaterializedInterest = userPrincipal == 0 || currentRateIndex <= checkpoint
+            ? 0
+            : Math.mulDiv(userPrincipal, currentRateIndex - checkpoint, INDEX_SCALE);
+        return userPrincipal + accruedInterest[asset][user] + unmaterializedInterest;
     }
     function getUserBorrow(address user, address asset) external view returns (uint256) { return _currentDebt(asset, user); }
     function getTotalBorrowed(address asset) external view returns (uint256) { return _previewTotalBorrowed(asset); }
