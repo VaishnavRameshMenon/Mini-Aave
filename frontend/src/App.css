@@ -795,3 +795,21 @@ button:disabled {
 .activity-table td { padding: 14px; border-bottom: 1px solid #eff2ef; }
 .activity-table a { color: var(--green-strong); text-decoration: none; }
 .activity-table a:hover { text-decoration: underline; }
+.analytics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 0 0 30px; }
+.chart-row { display: grid; grid-template-columns: 52px minmax(70px, 1fr) auto; align-items: center; gap: 12px; padding: 13px 0; border-top: 1px solid #eff2ef; font-size: 12px; }
+.chart-row strong { text-align: right; font-variant-numeric: tabular-nums; }
+.chart-track { height: 9px; overflow: hidden; border-radius: 99px; background: #edf1ee; }
+.chart-track span { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #8db99a, #436d50); transition: width .35s ease; }
+.chart-track.split span { background: linear-gradient(90deg, #7885c2, #9ca4d1); }
+.market-table { min-width: 920px; }
+.market-subtitle { display: block; margin-top: 4px; color: var(--muted); font-size: 10px; }
+.status-confirmed { color: #16845b; font-size: 12px; font-weight: 650; }
+.apy-positive { color: #386a49; font-weight: 700; }
+.table-action { border: 1px solid #d6e6da; border-radius: 7px; padding: 7px 11px; background: #edf5ef; color: #355e45; font-size: 11px; font-weight: 700; }
+.table-action:hover { background: #dcecdf; }
+
+@media(max-width:760px) {
+  .analytics-grid { grid-template-columns: 1fr; }
+  .chart-row { grid-template-columns: 42px minmax(55px, 1fr) auto; gap: 8px; }
+  .chart-row strong { font-size: 10px; }
+}

@@ -50,5 +50,6 @@ export async function ensureConfiguredNetwork() {
         ...(EXPLORER_URL ? { blockExplorerUrls: [EXPLORER_URL] } : {}),
       }],
     });
+    await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
   }
 }

@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import {Test} from "forge-std/Test.sol";
+import {PriceOracle} from "../src/PriceOracle.sol";
+import {MockAggregatorV3} from "../src/mocks/MockAggregatorV3.sol";
+
+contract PriceOracleTest is Test {
+    PriceOracle internal oracle;
+    MockAggregatorV3 internal feed;
+    address internal constant ASSET = address(0xA55E7);
+
+    function setUp() public {
+        oracle = new PriceOracle();
+        feed = new MockAggregatorV3(8, 2_500e8);
+    }
+
+    function testChainlinkFeedReturnsEightDecimalPrice() public {
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+        assertEq(oracle.getPrice(ASSET), 2_500e8);
+    }
+
+    function testFeedDecimalsAreNormalizedToEight() public {
+        MockAggregatorV3 eighteenDecimalFeed = new MockAggregatorV3(18, 2_500e18);
+        oracle.setPriceFeed(ASSET, address(eighteenDecimalFeed), 1 hours);
+        assertEq(oracle.getPrice(ASSET), 2_500e8);
+    }
+
+    function testStalePriceReverts() public {
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+        vm.warp(block.timestamp + 1 hours + 1);
+        vm.expectRevert(PriceOracle.StalePrice.selector);
+        oracle.getPrice(ASSET);
+    }
+
+    function testNegativeAnswerAndIncompleteRoundRevert() public {
+        feed.setRound(-1, block.timestamp, 2, 2);
+        vm.expectRevert(PriceOracle.InvalidPrice.selector);
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+
+        feed.setRound(2_500e8, block.timestamp, 2, 1);
+        vm.expectRevert(PriceOracle.InvalidPrice.selector);
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+    }
+
+    function testManualTestPriceRemainsAvailableWithoutFeed() public {
+        oracle.setPrice(ASSET, 1e8);
+        assertEq(oracle.getPrice(ASSET), 1e8);
+    }
+
+    function testOnlyOwnerCanSetFeedsAndManualPrices() public {
+        vm.startPrank(address(0xBAD));
+        vm.expectRevert();
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+        vm.expectRevert();
+        oracle.setPrice(ASSET, 1e8);
+        vm.stopPrank();
+    }
+}

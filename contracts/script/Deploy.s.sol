@@ -9,6 +9,8 @@ import {MockWETH} from "../src/MockWETH.sol";
 import {LendingPool} from "../src/LendingPool.sol";
 
 contract Deploy is Script {
+    address internal constant SEPOLIA_ETH_USD_FEED = 0x694AA1769357215DE4FAC081bf1f309aDC325306;
+
     function run() external {
         vm.startBroadcast();
 
@@ -23,9 +25,15 @@ contract Deploy is Script {
         pool.addAsset(address(usdc));
         pool.addAsset(address(weth));
 
-        // Set oracle prices (8 decimal precision)
-        pool.setAssetPrice(address(usdc), 1e8);       // $1
-        pool.setAssetPrice(address(weth), 2000e8);    // $2,000
+        // MockUSDC has an explicitly test-only $1 manual price. MockWETH can
+        // use Chainlink ETH/USD on Sepolia; local runs use deterministic mock prices.
+        pool.setAssetPrice(address(usdc), 1e8);
+        if (block.chainid == 11155111) {
+            address wethFeed = vm.envOr("SEPOLIA_WETH_USD_FEED", SEPOLIA_ETH_USD_FEED);
+            pool.setPriceFeed(address(weth), wethFeed, 1 hours);
+        } else {
+            pool.setAssetPrice(address(weth), 2_000e8);
+        }
 
         // Set Loan-to-Value ratios (Basis Points)
         pool.setLTV(address(usdc), 7500); // 75%

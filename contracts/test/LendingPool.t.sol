@@ -25,6 +25,11 @@ contract LendingPoolTest is Test {
         pool.addAsset(address(usdc));
         pool.addAsset(address(weth));
 
+        // The historic interest assertions in this suite exercise borrower
+        // and supplier index accounting at a deterministic 5% rate. Dynamic
+        // curve behavior is covered separately by InterestRateModelTest.
+        pool.setInterestRateModel(500, 0, 0, 8000, 0);
+
         // Configure mock prices ($1 USDC, $2,000 WETH) and 75% LTV.
         pool.setAssetPrice(address(usdc), 1e8);
         pool.setAssetPrice(address(weth), 2_000e8);
@@ -663,7 +668,7 @@ contract LendingPoolTest is Test {
         vm.prank(alice);
         pool.borrow(address(usdc), alicePrincipal);
 
-        // Advance one year — both borrowed at the same timestamp
+        // Advance one year; interest accrues in the live index view.
         vm.warp(block.timestamp + 365 days);
 
         uint256 bobExpected   = bobPrincipal   + _expectedInterest(bobPrincipal,   365 days);
@@ -714,7 +719,7 @@ contract LendingPoolTest is Test {
         uint256 totalAfterBorrow = pool.getTotalBorrowed(address(usdc));
         assertEq(totalAfterBorrow, principal);
 
-        // Advance 1 year, then trigger materialisation via a second borrow
+        // Advance one year; interest accrues in the live index view.
         vm.warp(block.timestamp + 365 days);
 
         // alice supplies more so there is liquidity for another borrow
@@ -1002,16 +1007,14 @@ contract LendingPoolTest is Test {
         assertApproxEqAbs(totalInterestPaid, trueSimple, 2);
     }
 
-    // ── Finding #2 — totalBorrowed gap documented and tested ──────
+    // Finding #2: reserve totals include indexed interest.
 
     /**
-     * Verifies the documented limitation: totalBorrowed understates the
-     * real outstanding debt between materialisation events.
-     * This is NOT a solvency bug — the pool receives MORE tokens on
-     * repayment than it lent out (principal + interest), so it never
-     * runs out of tokens due to interest accrual.
+     * Verifies live reserve totals and borrower debt both include interest before
+     * the reserve index is materialized by a state-changing action.
+     * Repayment clears both indexed debt and the underlying token balance.
      */
-    function testTotalBorrowedUnderstatementIsAccountingOnly() public {
+    function testTotalBorrowedIncludesUnmaterializedInterest() public {
         _aliceSupplies1000USDC();
 
         uint256 p = 500 * 10 ** 6;
@@ -1021,17 +1024,15 @@ contract LendingPoolTest is Test {
         // totalBorrowed reflects principal only right after borrow
         assertEq(pool.getTotalBorrowed(address(usdc)), p);
 
-        // Advance 1 year — interest of 25 USDC has accrued but NOT materialised
+        // Advance one year; interest accrues in the live index view.
         vm.warp(block.timestamp + 365 days);
         uint256 interest = _expectedInterest(p, 365 days);
 
         // getUserBorrow (live view) includes the unmaterialised interest
         assertEq(pool.getUserBorrow(bob, address(usdc)), p + interest);
 
-        // getTotalBorrowed does NOT yet include it — documented limitation
-        assertEq(pool.getTotalBorrowed(address(usdc)), p);
-        // The gap = real debt - totalBorrowed = interest
-        assertEq(pool.getUserBorrow(bob, address(usdc)) - pool.getTotalBorrowed(address(usdc)), interest);
+        // The reserve total and borrower view read the same live debt index.
+        assertEq(pool.getTotalBorrowed(address(usdc)), p + interest);
 
         // After repayment, the pool receives MORE tokens than it held lent out,
         // confirming there is no solvency hole.
