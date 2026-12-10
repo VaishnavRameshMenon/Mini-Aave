@@ -28,17 +28,17 @@ contract PriceOracleTest is Test {
 
     function testStalePriceReverts() public {
         oracle.setPriceFeed(ASSET, address(feed), 1 hours);
-        vm.warp(block.timestamp + 1 hours + 1);
+        vm.warp(vm.getBlockTimestamp() + 1 hours + 1);
         vm.expectRevert(PriceOracle.StalePrice.selector);
         oracle.getPrice(ASSET);
     }
 
     function testNegativeAnswerAndIncompleteRoundRevert() public {
-        feed.setRound(-1, block.timestamp, 2, 2);
+        feed.setRound(-1, vm.getBlockTimestamp(), 2, 2);
         vm.expectRevert(PriceOracle.InvalidPrice.selector);
         oracle.setPriceFeed(ASSET, address(feed), 1 hours);
 
-        feed.setRound(2_500e8, block.timestamp, 2, 1);
+        feed.setRound(2_500e8, vm.getBlockTimestamp(), 2, 1);
         vm.expectRevert(PriceOracle.InvalidPrice.selector);
         oracle.setPriceFeed(ASSET, address(feed), 1 hours);
     }

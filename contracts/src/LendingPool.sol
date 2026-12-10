@@ -408,7 +408,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
         require(totalDebt > 0, "No outstanding debt");
         uint256 repayAmount = amount > totalDebt ? totalDebt : amount;
         uint256 interestDue = accruedInterest[asset][msg.sender];
-        uint256 principalPaid;
+        uint256 principalPaid = 0;
         if (repayAmount >= interestDue) {
             principalPaid = repayAmount - interestDue;
             accruedInterest[asset][msg.sender] = 0;
@@ -467,7 +467,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     function _reduceDebtAfterLiquidation(address asset, address borrower, uint256 debt, uint256 repaid) internal {
         uint256 interestDue = accruedInterest[asset][borrower];
-        uint256 principalPaid;
+        uint256 principalPaid = 0;
         if (repaid >= interestDue) {
             principalPaid = repaid - interestDue;
             accruedInterest[asset][borrower] = 0;

@@ -16,6 +16,10 @@ contract LendingPoolTest is Test {
     address alice = address(0x1234);
     address bob = address(0x5678);
 
+    function testDeployedPoolRuntimeFitsEIP170() public view {
+        assertLt(address(pool).code.length, 24_576, "LendingPool exceeds EIP-170 runtime limit");
+    }
+
     function setUp() public {
         usdc = new MockUSDC();
         weth = new MockWETH();
@@ -427,7 +431,7 @@ contract LendingPoolTest is Test {
     //              ────────────────────────────────────
     //              10 000 × 365 days
     //
-    // All tests use vm.warp() to advance block.timestamp.
+    // Timestamp snapshots use vm.getBlockTimestamp() alongside vm.warp().
     // ─────────────────────────────────────────────
 
     // ── Helper constants ───────────────────────────
@@ -471,7 +475,7 @@ contract LendingPoolTest is Test {
         pool.borrow(address(usdc), principal);
 
         // Advance exactly one year
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         // 5 % of 1 000 USDC = 50 USDC
         uint256 expectedInterest = _expectedInterest(principal, 365 days);
@@ -492,7 +496,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + elapsed);
+        vm.warp(vm.getBlockTimestamp() + elapsed);
 
         uint256 expectedDebt = principal + _expectedInterest(principal, elapsed);
         assertEq(pool.getUserBorrow(bob, address(usdc)), expectedDebt);
@@ -507,7 +511,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + elapsed);
+        vm.warp(vm.getBlockTimestamp() + elapsed);
 
         uint256 expectedDebt = principal + _expectedInterest(principal, elapsed);
         assertEq(pool.getUserBorrow(bob, address(usdc)), expectedDebt);
@@ -523,7 +527,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(weth), principal);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         uint256 expectedDebt = principal + _expectedInterest(principal, 365 days);
         assertEq(pool.getUserBorrow(bob, address(weth)), expectedDebt);
@@ -543,7 +547,7 @@ contract LendingPoolTest is Test {
 
         // Advance half a year
         uint256 elapsed = 365 days / 2;
-        vm.warp(block.timestamp + elapsed);
+        vm.warp(vm.getBlockTimestamp() + elapsed);
 
         uint256 interestOnFirst = _expectedInterest(firstBorrow, elapsed);
 
@@ -571,7 +575,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         // Full debt = principal + 1-year interest
         uint256 interest      = _expectedInterest(principal, 365 days);
@@ -597,7 +601,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         // After 1 year debt = 1 050 USDC
         uint256 interest  = _expectedInterest(principal, 365 days);
@@ -631,7 +635,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         uint256 interest  = _expectedInterest(principal, 365 days);
         uint256 totalDebt = principal + interest;
@@ -669,7 +673,7 @@ contract LendingPoolTest is Test {
         pool.borrow(address(usdc), alicePrincipal);
 
         // Advance one year; interest accrues in the live index view.
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         uint256 bobExpected   = bobPrincipal   + _expectedInterest(bobPrincipal,   365 days);
         uint256 aliceExpected = alicePrincipal + _expectedInterest(alicePrincipal, 365 days);
@@ -687,7 +691,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), borrowerAPrincipal);
 
-        uint256 firstBorrowTime = block.timestamp;
+        uint256 firstBorrowTime = vm.getBlockTimestamp();
         vm.warp(firstBorrowTime + 365 days / 2);
 
         // The reserve index is already nonzero when B enters, while A still
@@ -695,7 +699,7 @@ contract LendingPoolTest is Test {
         vm.prank(alice);
         pool.borrow(address(usdc), borrowerBPrincipal);
 
-        uint256 secondBorrowTime = block.timestamp;
+        uint256 secondBorrowTime = vm.getBlockTimestamp();
         vm.warp(secondBorrowTime + 365 days / 2);
 
         uint256 borrowerAExpected = borrowerAPrincipal + _expectedInterest(borrowerAPrincipal, 365 days);
@@ -713,7 +717,7 @@ contract LendingPoolTest is Test {
         uint256 p = 400 * 10 ** 6;
         vm.prank(bob);
         pool.borrow(address(usdc), p);
-        uint256 t0 = block.timestamp;
+        uint256 t0 = vm.getBlockTimestamp();
 
         vm.warp(t0 + 365 days / 2);
         uint256 firstInterest = _expectedInterest(p, 365 days / 2);
@@ -749,7 +753,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(weth), wethBorrow);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         uint256 expectedUSDC = usdcBorrow + _expectedInterest(usdcBorrow, 365 days);
         uint256 expectedWETH = wethBorrow + _expectedInterest(wethBorrow, 365 days);
@@ -772,7 +776,7 @@ contract LendingPoolTest is Test {
         assertEq(totalAfterBorrow, principal);
 
         // Advance one year; interest accrues in the live index view.
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         // alice supplies more so there is liquidity for another borrow
         vm.prank(alice);
@@ -801,7 +805,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         uint256 interest  = _expectedInterest(principal, 365 days);
         uint256 totalDebt = principal + interest;
@@ -831,7 +835,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        vm.warp(block.timestamp + 1); // 1 second
+        vm.warp(vm.getBlockTimestamp() + 1); // 1 second
 
         uint256 computedInterest = _expectedInterest(principal, 1);
         // This should round to 0 for a 100-token loan over 1 second
@@ -876,7 +880,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), principal);
 
-        uint256 t0 = block.timestamp;
+        uint256 t0 = vm.getBlockTimestamp();
 
         // ── 6-month mark: trigger a materialisation via a tiny second borrow ──
         vm.warp(t0 + 365 days / 2);
@@ -922,7 +926,7 @@ contract LendingPoolTest is Test {
         pool.borrow(address(usdc), p);
 
         // Warp so 50 USDC of interest accrues
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
         uint256 interest = _expectedInterest(p, 365 days); // 50 USDC
 
         // Bob mints just enough to cover the interest portion
@@ -950,7 +954,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), p);
 
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
         uint256 interest = _expectedInterest(p, 365 days); // 50 USDC
 
         usdc.mint(bob, interest);
@@ -975,7 +979,7 @@ contract LendingPoolTest is Test {
         // ── First borrow ──
         vm.prank(bob);
         pool.borrow(address(usdc), p1);
-        uint256 t0 = block.timestamp;
+        uint256 t0 = vm.getBlockTimestamp();
 
         // Warp 1 year
         vm.warp(t0 + 365 days);
@@ -1001,7 +1005,7 @@ contract LendingPoolTest is Test {
         uint256 p2 = 200 * 10 ** 6;
         vm.prank(bob);
         pool.borrow(address(usdc), p2);
-        uint256 t1 = block.timestamp;
+        uint256 t1 = vm.getBlockTimestamp();
 
         // Immediately after borrow — no interest yet
         assertEq(pool.getUserBorrow(bob, address(usdc)), p2);
@@ -1028,7 +1032,7 @@ contract LendingPoolTest is Test {
         vm.prank(bob);
         pool.borrow(address(usdc), p);
 
-        uint256 t0 = block.timestamp;
+        uint256 t0 = vm.getBlockTimestamp();
 
         // ── Trigger materialisation at 6 months (via a 1-wei borrow) ──
         vm.warp(t0 + 365 days / 2);
@@ -1079,7 +1083,7 @@ contract LendingPoolTest is Test {
         assertEq(pool.getTotalBorrowed(address(usdc)), p);
 
         // Advance one year; interest accrues in the live index view.
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
         uint256 interest = _expectedInterest(p, 365 days);
 
         // getUserBorrow (live view) includes the unmaterialised interest

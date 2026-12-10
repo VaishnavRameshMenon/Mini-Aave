@@ -57,21 +57,8 @@ button:disabled {
 .brand {
     display: flex;
     align-items: center;
-    gap: 12px;
     padding: 2px 9px 38px;
     font-family: 'Space Grotesk', sans-serif
-}
-
-.brand-mark {
-    width: 38px;
-    height: 38px;
-    border-radius: 12px;
-    background: #c6e5d0;
-    display: grid;
-    place-items: center;
-    font-weight: 700;
-    color: #244331;
-    font-size: 19px
 }
 
 .brand strong,
@@ -80,8 +67,9 @@ button:disabled {
 }
 
 .brand strong {
-    font-size: 15px;
-    letter-spacing: .3px
+    font-size: 17px;
+    letter-spacing: .55px;
+    color: #17231c
 }
 
 .brand small {

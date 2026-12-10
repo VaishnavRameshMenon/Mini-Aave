@@ -28,6 +28,34 @@ const ASSETS = [
   { symbol: "WETH", name: "Mock Wrapped Ether", addressKey: "WETH" as const, decimals: WETH_DECIMALS },
 ];
 
+async function waitForTransaction(transaction: ethers.TransactionResponse) {
+  try {
+    return await transaction.wait();
+  } catch (error: any) {
+    // Ethers reports speed-ups/cancellations as TRANSACTION_REPLACED instead
+    // of returning the mined receipt. Surface the actual replacement result.
+    if (error?.code === "TRANSACTION_REPLACED" && error.receipt) {
+      if (error.cancelled) throw new Error("The transaction was cancelled or replaced in MetaMask.");
+      return error.receipt as ethers.TransactionReceipt;
+    }
+    throw error;
+  }
+}
+
+function transactionErrorMessage(error: any) {
+  if (error?.code === "TRANSACTION_REPLACED" && error.cancelled) {
+    return "The transaction was cancelled or replaced in MetaMask.";
+  }
+  const detail = error?.reason || error?.shortMessage || error?.info?.error?.message || error?.message;
+  if (typeof detail === "string" && /already imported/i.test(detail)) {
+    return "Anvil has already received this signed transaction. Check MetaMask Activity and the account nonce before retrying; no second transaction was submitted by the app.";
+  }
+  if (typeof detail === "string" && /execution reverted/i.test(detail)) {
+    return `Transaction reverted: ${detail}`;
+  }
+  return detail || "Transaction failed. Check the network, token balance, allowance, and pool liquidity.";
+}
+
 type Market = {
   symbol: string; name: string; price: number; priceSource: string; supplyApr: number;
   borrowApr: number; supplied: number; borrowed: number; liquidity: number; utilization: number; ltv: number;
@@ -307,13 +335,22 @@ function App() {
         if (allowance < parsedAmount) {
           setMessage(`Approve ${asset} in MetaMask…`);
           const approval = await token.approve(CONTRACTS.LENDING_POOL, parsedAmount);
-          setMessage("Waiting for approval confirmation…");
-          const approvalReceipt = await approval.wait();
+          setMessage(`Approval ${approval.hash.slice(0, 10)}… submitted; waiting for confirmation…`);
+          const approvalReceipt = await waitForTransaction(approval);
           if (!approvalReceipt || approvalReceipt.status !== 1) throw new Error("Token approval failed or was reverted. No protocol action was sent.");
+
+          // A successful receipt should make the exact requested allowance
+          // visible. Verify it before opening a second wallet transaction.
+          const confirmedAllowance: bigint = await token.allowance(account, CONTRACTS.LENDING_POOL);
+          if (confirmedAllowance < parsedAmount) {
+            throw new Error(`Approval confirmed, but ${asset} allowance is still below the requested amount. Refresh the wallet and retry.`);
+          }
         }
       }
 
       let tx;
+
+      setMessage(`Confirm ${actionLabel(action)} in MetaMask…`);
 
       switch (action) {
         case "supply":
@@ -347,8 +384,8 @@ function App() {
           break;
       }
 
-      setMessage("Confirm the transaction in MetaMask…");
-      const receipt = await tx.wait();
+      setMessage(`Transaction ${tx.hash.slice(0, 10)}… submitted; waiting for confirmation…`);
+      const receipt = await waitForTransaction(tx);
       if (!receipt || receipt.status !== 1) throw new Error("Transaction reverted. Your wallet should show the failed transaction details.");
 
       setMessage("Transaction successful!");
@@ -362,11 +399,18 @@ function App() {
       const code = err?.code;
       setMessage(code === 4001
         ? "Transaction rejected in MetaMask."
-        : err?.reason || err?.shortMessage || err?.info?.error?.message || err?.message || "Transaction failed. Check the network, token balance, allowance, and pool liquidity.");
+        : transactionErrorMessage(err));
     } finally {
       transactionLock.current = false;
       setBusy(false);
     }
+  }
+
+  function actionLabel(action: "supply" | "withdraw" | "borrow" | "repay" | "depositCollateral" | "withdrawCollateral") {
+    return ({
+      supply: "supply", withdraw: "withdraw", borrow: "borrow", repay: "repay",
+      depositCollateral: "collateral deposit", withdrawCollateral: "collateral withdrawal",
+    })[action];
   }
 
   function disconnectWallet() {
@@ -476,7 +520,7 @@ function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="brand"><div className="brand-mark">M</div><div><strong>MINI AAVE</strong><small>MARKETS</small></div></div>
+        <div className="brand"><div><strong>MINI AAVE</strong><small>MARKETS</small></div></div>
         <div className="sidebar-label">PROTOCOL</div>
         <nav>{navItems.map(item => <button key={item} className={`nav-link ${activePage === item ? 'active' : ''}`} onClick={() => setActivePage(item)}><span className="nav-symbol">{item === 'Overview' ? '◈' : item === 'Markets' ? '⌁' : item === 'Supply & Borrow' ? '↗' : '▤'}</span>{item}</button>)}</nav>
         <div className="sidebar-bottom"><div className="network-card"><span className="online-dot" /><div><strong>{CHAIN_NAME}</strong><small>Chain ID {CHAIN_ID}</small></div></div><div className="sidebar-note">MINI AAVE <span>v1.0</span></div></div>

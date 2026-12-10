@@ -72,7 +72,7 @@ contract InterestRateModelTest is Test {
     function testSupplierBalanceAndReserveTotalsAccrueBorrowInterest() public {
         vm.prank(borrower);
         pool.borrow(address(usdc), 500e6);
-        vm.warp(block.timestamp + 365 days);
+        vm.warp(vm.getBlockTimestamp() + 365 days);
 
         assertGt(pool.getUserBorrow(borrower, address(usdc)), 500e6);
         assertGt(pool.getUserSupply(supplier, address(usdc)), 1_000e6);
@@ -90,7 +90,7 @@ contract InterestRateModelTest is Test {
         pool.borrow(address(usdc), borrowerAPrincipal);
         uint256 firstRate = pool.getBorrowRateBps(address(usdc));
         assertEq(firstRate, 700);
-        uint256 firstTime = block.timestamp;
+        uint256 firstTime = vm.getBlockTimestamp();
         vm.warp(firstTime + halfYear);
 
         weth.mint(laterBorrower, 2 ether);
@@ -103,7 +103,7 @@ contract InterestRateModelTest is Test {
         pool.borrow(address(usdc), borrowerBPrincipal);
         uint256 secondRate = pool.getBorrowRateBps(address(usdc));
         assertGt(secondRate, firstRate);
-        uint256 secondTime = block.timestamp;
+        uint256 secondTime = vm.getBlockTimestamp();
         vm.warp(secondTime + halfYear);
 
         uint256 borrowerAExpected = borrowerAPrincipal + _interestAtRate(borrowerAPrincipal, firstRate, halfYear)

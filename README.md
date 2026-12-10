@@ -89,10 +89,13 @@ Vite variables are public in the built app. Never place private keys, seed phras
 ```powershell
 cd contracts
 forge build
+forge build --sizes
 forge test -vv
 cd ..\frontend
 npm run build
 ```
+
+Foundry builds use the Solidity optimizer (`optimizer = true`, `optimizer_runs = 200`) with IR enabled. These are the deployment compilation settings; do not disable optimization for a deployable pool build. `forge build --sizes` reports deployed runtime bytecode sizes and still enforces the EIP-170 limit.
 
 Frontend automated tests are not configured. The contract tests cover existing pool behavior plus dynamic rate points, supplier index accrual, and Chainlink feed decimal/freshness/round validation. A production build checks TypeScript and Vite bundling but does not replace browser tests against deployed contracts.
 
