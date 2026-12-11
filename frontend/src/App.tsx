@@ -23,6 +23,9 @@ import {
 
 const USDC_DECIMALS = 6;
 const WETH_DECIMALS = 18;
+const ACTIVITY_BLOCK_RANGE = 2_000;
+const MAX_ACTIVITY_LOOKBACK = 100_000;
+const MAX_ACTIVITY_ROWS = 50;
 const ASSETS = [
   { symbol: "USDC", name: "Mock USD Coin", addressKey: "USDC" as const, decimals: USDC_DECIMALS },
   { symbol: "WETH", name: "Mock Wrapped Ether", addressKey: "WETH" as const, decimals: WETH_DECIMALS },
@@ -228,49 +231,81 @@ function App() {
       if (Number(chain.chainId) !== CHAIN_ID) throw new Error(`Read RPC is on chain ${chain.chainId}; expected ${CHAIN_ID}.`);
       const pool = new ethers.Contract(CONTRACTS.LENDING_POOL, PoolAbi, provider);
       const userTopic = ethers.zeroPadValue(user, 32);
-      const events = [
-        ["Supplied", "Supplied(address,address,uint256)"],
-        ["Withdrawn", "Withdrawn(address,address,uint256)"],
-        ["Borrowed", "Borrowed(address,address,uint256)"],
-        ["Repaid", "Repaid(address,address,uint256)"],
-        ["CollateralDeposited", "CollateralDeposited(address,address,uint256)"],
-        ["CollateralWithdrawn", "CollateralWithdrawn(address,address,uint256)"],
-        ["Liquidated", "Liquidated(address,address,address,address,uint256,uint256)"],
-      ] as const;
       const latestBlock = await provider.getBlockNumber();
+      // A zero deployment block is a common unset value. Never scan from
+      // genesis on a public RPC: that creates thousands of log requests and
+      // often trips provider range/rate limits. Keep the history window
+      // bounded while still including an explicitly configured deployment block.
+      const historyFloor = Math.max(DEPLOYMENT_BLOCK, latestBlock - MAX_ACTIVITY_LOOKBACK);
+      if (historyFloor > latestBlock) {
+        if (requestId === activitySequence.current) setActivity([]);
+        return;
+      }
+      const regularEventTopics = [
+        "Supplied(address,address,uint256)",
+        "Withdrawn(address,address,uint256)",
+        "Borrowed(address,address,uint256)",
+        "Repaid(address,address,uint256)",
+        "CollateralDeposited(address,address,uint256)",
+        "CollateralWithdrawn(address,address,uint256)",
+      ].map((signature) => ethers.id(signature));
+      const liquidationTopic = ethers.id("Liquidated(address,address,address,address,uint256,uint256)");
       let scanEnd = latestBlock;
       let allLogs: ethers.Log[] = [];
-      while (scanEnd >= DEPLOYMENT_BLOCK && allLogs.length < 50) {
-        const scanStart = Math.max(DEPLOYMENT_BLOCK, scanEnd - 1_999);
-        const queries = await Promise.all(events.flatMap(([name, signature]) => {
-          const userTopicPositions = name === "Liquidated" ? [1, 2] : [1];
-          return userTopicPositions.map((position) => provider.getLogs({
-            address: CONTRACTS.LENDING_POOL,
-            fromBlock: scanStart,
-            toBlock: scanEnd,
-            topics: [ethers.id(signature), position === 1 ? userTopic : null, position === 2 ? userTopic : null],
-          }));
-        }));
-        allLogs = [...allLogs, ...queries.flat()];
+      while (scanEnd >= historyFloor && allLogs.length < MAX_ACTIVITY_ROWS) {
+        const scanStart = Math.max(historyFloor, scanEnd - ACTIVITY_BLOCK_RANGE + 1);
+        // Query grouped event signatures, and keep requests sequential to avoid
+        // JSON-RPC batching/rate-limit failures on public Sepolia endpoints.
+        const regularLogs = await provider.getLogs({
+          address: CONTRACTS.LENDING_POOL,
+          fromBlock: scanStart,
+          toBlock: scanEnd,
+          topics: [regularEventTopics, userTopic],
+        });
+        const liquidatorLogs = await provider.getLogs({
+          address: CONTRACTS.LENDING_POOL,
+          fromBlock: scanStart,
+          toBlock: scanEnd,
+          topics: [liquidationTopic, userTopic],
+        });
+        const borrowerLogs = await provider.getLogs({
+          address: CONTRACTS.LENDING_POOL,
+          fromBlock: scanStart,
+          toBlock: scanEnd,
+          topics: [liquidationTopic, null, userTopic],
+        });
+        allLogs = [...allLogs, ...regularLogs, ...liquidatorLogs, ...borrowerLogs];
         scanEnd = scanStart - 1;
       }
       allLogs = [...new Map(allLogs.map((log) => [`${log.transactionHash}-${log.index}`, log])).values()];
-      const rows = (await Promise.all(allLogs.map(async (log) => {
+      const selectedLogs = allLogs.sort((a, b) => b.blockNumber - a.blockNumber || b.index - a.index).slice(0, MAX_ACTIVITY_ROWS);
+      const blockTimestamps = new Map<number, number>();
+      for (const blockNumber of new Set(selectedLogs.map((log) => log.blockNumber))) {
+        try {
+          const block = await provider.getBlock(blockNumber);
+          if (block) blockTimestamps.set(blockNumber, block.timestamp);
+        } catch {
+          // A missing timestamp should not hide an otherwise confirmed event.
+        }
+      }
+      const rows = selectedLogs.map((log) => {
         const parsed = pool.interface.parseLog(log);
-        if (!parsed) return [];
+        if (!parsed) return null;
         const assetAddress = String(parsed.name === "Liquidated" ? parsed.args.debtAsset : parsed.args.asset);
         const token = assetAddress.toLowerCase() === CONTRACTS.USDC.toLowerCase() ? "USDC" : assetAddress.toLowerCase() === CONTRACTS.WETH.toLowerCase() ? "WETH" : assetAddress.slice(0, 8);
         const decimals = token === "USDC" ? USDC_DECIMALS : WETH_DECIMALS;
-        const block = await provider.getBlock(log.blockNumber);
         const rawAmount = parsed.name === "Liquidated" ? parsed.args.debtRepaid : parsed.args.amount;
-        return [{ hash: log.transactionHash, type: parsed.name, asset: token, amount: ethers.formatUnits(rawAmount, decimals), block: log.blockNumber, timestamp: block?.timestamp ?? 0 }];
-      }))).flat().sort((a, b) => b.block - a.block).slice(0, 50);
+        return { hash: log.transactionHash, type: parsed.name, asset: token, amount: ethers.formatUnits(rawAmount, decimals), block: log.blockNumber, timestamp: blockTimestamps.get(log.blockNumber) ?? 0 };
+      }).filter((row): row is NonNullable<typeof row> => row !== null);
       if (requestId === activitySequence.current) setActivity(rows);
     } catch (error) {
       console.warn("Could not load on-chain activity", error);
       if (requestId === activitySequence.current) {
         setActivity([]);
-        setActivityError((error as any)?.shortMessage || (error as any)?.message || "Could not load transaction history from the configured RPC.");
+        const message = String((error as any)?.shortMessage || (error as any)?.message || "").toLowerCase();
+        setActivityError(message.includes("chain")
+          ? "Transaction history is unavailable because the read connection is on the wrong network. Switch to Sepolia and refresh."
+          : "Transaction history is temporarily unavailable. The Sepolia RPC could not serve the event-log request; check the RPC configuration and refresh.");
       }
     } finally {
       if (requestId === activitySequence.current) setActivityLoading(false);
