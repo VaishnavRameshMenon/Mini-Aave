@@ -43,6 +43,26 @@ contract PriceOracleTest is Test {
         oracle.setPriceFeed(ASSET, address(feed), 1 hours);
     }
 
+    function testZeroAnswerAndFutureTimestampAreRejected() public {
+        feed.setRound(0, vm.getBlockTimestamp(), 2, 2);
+        vm.expectRevert(PriceOracle.InvalidPrice.selector);
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+
+        feed.setRound(2_500e8, vm.getBlockTimestamp() + 1, 2, 2);
+        vm.expectRevert(PriceOracle.StalePrice.selector);
+        oracle.setPriceFeed(ASSET, address(feed), 1 hours);
+    }
+
+    function testFeedPrecisionMustBeSupportedAndNormalizeToNonzero() public {
+        MockAggregatorV3 unsupported = new MockAggregatorV3(19, 2_500e19);
+        vm.expectRevert(PriceOracle.InvalidFeed.selector);
+        oracle.setPriceFeed(ASSET, address(unsupported), 1 hours);
+
+        MockAggregatorV3 tooSmall = new MockAggregatorV3(18, 1);
+        vm.expectRevert(PriceOracle.InvalidPrice.selector);
+        oracle.setPriceFeed(ASSET, address(tooSmall), 1 hours);
+    }
+
     function testManualTestPriceRemainsAvailableWithoutFeed() public {
         oracle.setPrice(ASSET, 1e8);
         assertEq(oracle.getPrice(ASSET), 1e8);

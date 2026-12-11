@@ -1,9 +1,12 @@
 .env
 .env.*
 !.env.example
+!frontend/.env.sepolia.example
 node_modules/
 cache/
 out/
 broadcast/
 .DS_Store
 contracts/.git-backup/
+/bot/dist/
+/bot/.state.json
