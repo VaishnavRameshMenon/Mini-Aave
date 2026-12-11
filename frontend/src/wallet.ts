@@ -20,7 +20,9 @@ export const CONTRACTS = {
   LENDING_POOL: env.VITE_LENDING_POOL_ADDRESS || (CHAIN_ID === 31337 ? "0x9fE46736679d2D9a65F0992F2272dE9f3c7fa6e0" : ""),
   PRICE_ORACLE: env.VITE_PRICE_ORACLE_ADDRESS || (CHAIN_ID === 31337 ? "0x75537828f2ce51be7289709686A69CbFDbB714F1" : ""),
 };
-export const RPC_URL = env.VITE_RPC_URL || "http://127.0.0.1:8545";
+// Do not silently fall back to Anvil on a public network. Vercel must provide
+// the build-time VITE_RPC_URL value for Sepolia (or another configured chain).
+export const RPC_URL = env.VITE_RPC_URL || (CHAIN_ID === 31337 ? "http://127.0.0.1:8545" : "");
 export const NETWORK_CONFIGURED = Object.values(CONTRACTS).every((address) => ethers.isAddress(address));
 
 export async function getBrowserProvider() {
@@ -32,6 +34,9 @@ export async function getBrowserProvider() {
  * MetaMask being installed or pointed at the target chain. Writes still use
  * the injected wallet provider and are chain-checked before submission. */
 export function getReadProvider() {
+  if (!RPC_URL) {
+    throw new Error(`Missing VITE_RPC_URL for ${CHAIN_NAME}. Configure it in the hosting environment and redeploy.`);
+  }
   return new ethers.JsonRpcProvider(RPC_URL);
 }
 

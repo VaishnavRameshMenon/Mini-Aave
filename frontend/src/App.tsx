@@ -24,7 +24,7 @@ import {
 const USDC_DECIMALS = 6;
 const WETH_DECIMALS = 18;
 const ACTIVITY_BLOCK_RANGE = 2_000;
-const MAX_ACTIVITY_LOOKBACK = 100_000;
+const MAX_ACTIVITY_LOOKBACK = 10_000;
 const MAX_ACTIVITY_ROWS = 50;
 const ASSETS = [
   { symbol: "USDC", name: "Mock USD Coin", addressKey: "USDC" as const, decimals: USDC_DECIMALS },
@@ -303,9 +303,19 @@ function App() {
       if (requestId === activitySequence.current) {
         setActivity([]);
         const message = String((error as any)?.shortMessage || (error as any)?.message || "").toLowerCase();
+        const rpcError = error as any;
+        const rpcCode = rpcError?.info?.error?.code ?? rpcError?.error?.code ?? rpcError?.code;
+        const rpcDetail = String(rpcError?.info?.error?.message || rpcError?.error?.message || rpcError?.reason || message).toLowerCase();
+        // Avoid logging provider messages verbatim: some providers echo request
+        // metadata or credential-bearing endpoint details in RPC errors.
+        console.warn("Transaction history request failed", { code: String(rpcCode || "unknown") });
         setActivityError(message.includes("chain")
           ? "Transaction history is unavailable because the read connection is on the wrong network. Switch to Sepolia and refresh."
-          : "Transaction history is temporarily unavailable. The Sepolia RPC could not serve the event-log request; check the RPC configuration and refresh.");
+          : rpcDetail.includes("rate") || rpcDetail.includes("limit") || rpcCode === -32005
+            ? "The read RPC rate-limited the activity query. Refresh in a moment; the history scan is limited to recent blocks."
+            : message.includes("rpc url") || message.includes("rpc_url") || message.includes("read rpc")
+              ? "Transaction history needs a Sepolia read endpoint. Set VITE_RPC_URL in the Vercel project and redeploy."
+              : "Transaction history is temporarily unavailable. Check the Vercel VITE_RPC_URL setting and that its Sepolia RPC endpoint is reachable, then refresh.");
       }
     } finally {
       if (requestId === activitySequence.current) setActivityLoading(false);
@@ -577,7 +587,7 @@ function App() {
 
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Supply & Borrow' && <>{renderPositions()}{renderManagePanel()}</>}
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <><section className="stats-grid"><article className="stat-card featured"><div className="stat-top"><span>USDC supplied</span></div><h2>{formatUserAmount(suppliedUSDC, 2, "USDC")}</h2></article><article className="stat-card"><div className="stat-top"><span>WETH supplied</span></div><h2>{formatUserAmount(suppliedWETH, 4, "WETH")}</h2></article><article className="stat-card"><div className="stat-top"><span>WETH collateral</span></div><h2>{formatUserAmount(collateralWETH, 4, "WETH")}</h2></article></section>{renderPositions()}<section className="position-card"><div className="section-heading"><div><h2>Risk overview</h2><p>Health factor</p></div></div><h2 className="health-value">{positionsLoading ? "Loading…" : positionsError ? "Unavailable" : healthFactor === '∞' ? '∞' : Number(healthFactor) > 0 ? Number(healthFactor).toFixed(3) : healthFactor}</h2><p className="stat-foot">{healthFactor === '∞' ? 'No outstanding debt recorded' : 'Positions below 1.0 may be liquidated.'}</p></section></>}
-          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Transactions' && <section className="positions-section"><div className="section-heading"><div><h2>On-chain activity</h2><p>Confirmed pool events for this wallet, read directly from the configured chain.</p></div></div>{activityLoading && <p className="stat-foot">Loading recent pool events…</p>}{activityError && <p className="error-foot">{activityError}</p>}<div className="action-panel activity-table-wrap"><table className="activity-table"><thead><tr><th>Action</th><th>Asset</th><th>Amount</th><th>Status</th><th>Time</th><th>Transaction</th></tr></thead><tbody>{activity.map((row) => <tr key={`${row.hash}-${row.type}`}><td>{row.type.replace("Collateral", "Collateral ")}</td><td>{row.asset}</td><td>{Number(row.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })}</td><td><span className="status-confirmed">Confirmed</span></td><td>{row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : `Block ${row.block}`}</td><td>{EXPLORER_URL ? <a href={`${EXPLORER_URL}/tx/${row.hash}`} target="_blank" rel="noreferrer">{row.hash.slice(0, 8)}…</a> : <span title={row.hash}>{row.hash.slice(0, 8)}…</span>}</td></tr>)}</tbody></table>{!activityLoading && !activityError && activity.length === 0 && <p className="stat-foot">No matching pool events were found. Confirm VITE_DEPLOYMENT_BLOCK and the RPC’s log access.</p>}</div></section>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Transactions' && <section className="positions-section"><div className="section-heading"><div><h2>On-chain activity</h2><p>Confirmed pool events for this wallet, read directly from the configured chain.</p></div></div>{activityLoading && <p className="stat-foot">Loading recent pool events…</p>}{activityError && <p className="error-foot">{activityError}</p>}<div className="action-panel activity-table-wrap"><table className="activity-table"><thead><tr><th>Action</th><th>Asset</th><th>Amount</th><th>Status</th><th>Time</th><th>Transaction</th></tr></thead><tbody>{activity.map((row) => <tr key={`${row.hash}-${row.type}`}><td>{row.type.replace("Collateral", "Collateral ")}</td><td>{row.asset}</td><td>{Number(row.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })}</td><td><span className="status-confirmed">Confirmed</span></td><td>{row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : `Block ${row.block}`}</td><td>{EXPLORER_URL ? <a href={`${EXPLORER_URL}/tx/${row.hash}`} target="_blank" rel="noreferrer">{row.hash.slice(0, 8)}…</a> : <span title={row.hash}>{row.hash.slice(0, 8)}…</span>}</td></tr>)}</tbody></table>{!activityLoading && !activityError && activity.length === 0 && <p className="stat-foot">No matching events were found in the recent block window. Set VITE_DEPLOYMENT_BLOCK to include older activity.</p>}</div></section>}
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <section className="position-card"><div className="section-heading"><div><h2>Borrowing capacity</h2><p>Calculated by the pool using configured oracle prices.</p></div></div><div className="position-row"><span>Debt value</span><strong>{formatUserUsd(Number(debtUsd))}</strong></div><div className="position-row"><span>Total capacity</span><strong>{formatUserUsd(Number(capacityUsd))}</strong></div><div className="position-row"><span>Available to borrow</span><strong>{formatUserUsd(Number(availableBorrowUsd))}</strong></div><div className="position-row"><span>Accrued interest</span><strong>{formatUserUsd(accruedInterestUsd)}</strong></div><div className="position-row"><span>Net position value</span><strong>{formatUserUsd(netPositionUsd)}</strong></div><p className="stat-foot">Health factor: {positionsLoading || positionsError ? "Unavailable" : healthFactor}. Positions below 1.0 may be liquidated.</p></section>}
           {message && <div className="status-message"><span className={busy ? 'loading-dot' : ''} />{message}</div>}
           <footer className="footer"><span>MINI AAVE</span><span>USDC / WETH</span></footer>
