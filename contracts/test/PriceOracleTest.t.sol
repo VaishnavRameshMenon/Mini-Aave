@@ -5,6 +5,16 @@ import {Test} from "forge-std/Test.sol";
 import {PriceOracle} from "../src/PriceOracle.sol";
 import {MockAggregatorV3} from "../src/mocks/MockAggregatorV3.sol";
 
+contract MutableDecimalsAggregatorV3 {
+    uint8 public decimals = 8;
+
+    function setDecimals(uint8 value) external { decimals = value; }
+
+    function latestRoundData() external view returns (uint80, int256, uint256, uint256, uint80) {
+        return (1, 1_250e8, block.timestamp, block.timestamp, 1);
+    }
+}
+
 contract PriceOracleTest is Test {
     PriceOracle internal oracle;
     MockAggregatorV3 internal feed;
@@ -61,6 +71,17 @@ contract PriceOracleTest is Test {
         MockAggregatorV3 tooSmall = new MockAggregatorV3(18, 1);
         vm.expectRevert(PriceOracle.InvalidPrice.selector);
         oracle.setPriceFeed(ASSET, address(tooSmall), 1 hours);
+    }
+
+    function testFeedPrecisionIsCachedAndOverflowingNormalizationReverts() public {
+        MutableDecimalsAggregatorV3 mutableFeed = new MutableDecimalsAggregatorV3();
+        oracle.setPriceFeed(ASSET, address(mutableFeed), 1 hours);
+        mutableFeed.setDecimals(19);
+        assertEq(oracle.getPrice(ASSET), 1_250e8, "configured feed decimals must remain stable");
+
+        MockAggregatorV3 overflowing = new MockAggregatorV3(0, type(int256).max);
+        vm.expectRevert(PriceOracle.InvalidPrice.selector);
+        oracle.setPriceFeed(ASSET, address(overflowing), 1 hours);
     }
 
     function testManualTestPriceRemainsAvailableWithoutFeed() public {

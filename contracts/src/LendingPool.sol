@@ -24,6 +24,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
     uint256 public constant LIQUIDATION_BONUS_BPS = 1_000;
     uint256 public constant HEALTH_FACTOR_SCALE = 1e18;
     uint256 public constant MAX_LIQUIDATION_CLOSE_FACTOR_BPS = 5_000;
+    uint256 public constant MAX_SUPPORTED_ASSETS = 32;
     uint256 private constant INDEX_SCALE = 1e18;
 
     struct Reserve {
@@ -42,6 +43,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     mapping(address => Reserve) public reserves;
     address[] public supportedAssets;
+    mapping(address => uint8) public assetDecimals;
 
     // principal and accruedInterest remain separate so accrued interest never
     // becomes part of the interest-bearing base.
@@ -66,6 +68,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
     PriceOracle public priceOracle;
 
     event AssetListed(address indexed asset);
+    event AssetDecimalsCached(address indexed asset, uint8 decimals);
     event Supplied(address indexed user, address indexed asset, uint256 amount);
     event Withdrawn(address indexed user, address indexed asset, uint256 amount);
     event Borrowed(address indexed user, address indexed asset, uint256 amount);
@@ -107,8 +110,10 @@ contract LendingPool is Ownable, ReentrancyGuard {
     function addAsset(address asset) external onlyOwner {
         require(asset != address(0), "Invalid asset");
         require(!reserves[asset].active, "Asset already listed");
+        require(supportedAssets.length < MAX_SUPPORTED_ASSETS, "Maximum supported assets reached");
         uint8 tokenDecimals = IERC20Metadata(asset).decimals();
         require(tokenDecimals <= 36, "Unsupported token decimals");
+        assetDecimals[asset] = tokenDecimals;
         reserves[asset] = Reserve({
             active: true,
             totalSupplied: 0,
@@ -122,6 +127,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
         });
         supportedAssets.push(asset);
         emit AssetListed(asset);
+        emit AssetDecimalsCached(asset, tokenDecimals);
     }
 
     function setAssetPrice(address asset, uint256 price) external onlyOwner {
@@ -146,9 +152,9 @@ contract LendingPool is Ownable, ReentrancyGuard {
         Reserve storage r = reserves[asset];
         if (!r.active || r.totalSupplied == 0) return 0;
         uint256 debt = _previewTotalBorrowed(asset);
-        uint256 supply = _previewTotalSupplied(asset);
-        if (supply == 0) return debt == 0 ? 0 : BPS_DENOMINATOR;
-        uint256 utilization = Math.mulDiv(debt, BPS_DENOMINATOR, supply);
+        uint256 supplied = _previewTotalSupplied(asset);
+        if (supplied == 0) return debt == 0 ? 0 : BPS_DENOMINATOR;
+        uint256 utilization = Math.mulDiv(debt, BPS_DENOMINATOR, supplied);
         return utilization > BPS_DENOMINATOR ? BPS_DENOMINATOR : utilization;
     }
 
@@ -177,8 +183,8 @@ contract LendingPool is Ownable, ReentrancyGuard {
     function getBorrowAPY(address asset) external view returns (uint256) { return getBorrowAPR(asset); }
     function getSupplyAPY(address asset) external view returns (uint256) { return getSupplyAPR(asset); }
 
-    function _borrowRateBps(address, uint256 debt, uint256 supply) internal view returns (uint256) {
-        uint256 utilization = supply == 0 ? 0 : Math.mulDiv(debt, BPS_DENOMINATOR, supply);
+    function _borrowRateBps(address, uint256 debt, uint256 totalSupply) internal view returns (uint256) {
+        uint256 utilization = totalSupply == 0 ? 0 : Math.mulDiv(debt, BPS_DENOMINATOR, totalSupply);
         if (utilization > BPS_DENOMINATOR) utilization = BPS_DENOMINATOR;
         if (utilization <= optimalUtilizationBps) {
             return baseBorrowRateBps + Math.mulDiv(slope1Bps, utilization, optimalUtilizationBps);
@@ -189,6 +195,8 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     function _previewBorrowIndex(address asset) internal view returns (uint256) {
         Reserve storage r = reserves[asset];
+        // Timestamp granularity is required for elapsed-time interest; any
+        // validator influence is bounded to the current block's timestamp.
         uint256 elapsed = block.timestamp - r.lastUpdateTimestamp;
         if (elapsed == 0 || r.currentBorrowRateBps == 0) return r.borrowIndex;
         uint256 rateTime = r.currentBorrowRateBps * elapsed;
@@ -224,6 +232,8 @@ contract LendingPool is Ownable, ReentrancyGuard {
             return;
         }
         uint256 elapsed = block.timestamp - r.lastUpdateTimestamp;
+        // Do not advance the index twice in one timestamp; this is the
+        // zero-elapsed-time guard for simple interest accrual.
         if (elapsed > 0) {
             uint256 previousBorrowIndex = r.borrowIndex;
             r.borrowIndex = _previewBorrowIndex(asset);
@@ -265,7 +275,10 @@ contract LendingPool is Ownable, ReentrancyGuard {
     function _safeTransferFromExact(address asset, address from, uint256 amount) internal {
         uint256 beforeBalance = IERC20(asset).balanceOf(address(this));
         IERC20(asset).safeTransferFrom(from, address(this), amount);
-        require(IERC20(asset).balanceOf(address(this)) - beforeBalance == amount, "Unsupported transfer fee");
+        uint256 afterBalance = IERC20(asset).balanceOf(address(this));
+        // Exact equality is intentional: accounting the requested amount when
+        // fewer tokens arrived would create unbacked supply or collateral.
+        require(afterBalance >= beforeBalance && afterBalance - beforeBalance == amount, "Unsupported transfer fee");
     }
 
     function _safeTransferExact(address asset, address to, uint256 amount) internal {
@@ -274,6 +287,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
         IERC20(asset).safeTransfer(to, amount);
         uint256 poolAfter = IERC20(asset).balanceOf(address(this));
         uint256 recipientAfter = IERC20(asset).balanceOf(to);
+        // Exact deltas reject fee-on-transfer and rebasing behavior on egress.
         require(poolBefore >= poolAfter && poolBefore - poolAfter == amount, "Unsupported transfer fee");
         require(recipientAfter >= recipientBefore && recipientAfter - recipientBefore == amount, "Unsupported transfer fee");
     }
@@ -315,7 +329,8 @@ contract LendingPool is Ownable, ReentrancyGuard {
         require(ltvBps[asset] > 0, "LTV not configured");
         require(amount > 0, "Amount must be greater than zero");
         _accrueReserve(asset);
-        priceOracle.getPrice(asset);
+        uint256 assetPrice = priceOracle.getPrice(asset);
+        require(assetPrice > 0, "Invalid asset price");
         _safeTransferFromExact(asset, msg.sender, amount);
         collateralBalance[asset][msg.sender] += amount;
         totalCollateral[asset] += amount;
@@ -339,8 +354,7 @@ contract LendingPool is Ownable, ReentrancyGuard {
 
     function _valueInUSD(address asset, uint256 amount) internal view returns (uint256) {
         uint256 price = priceOracle.getPrice(asset);
-        uint8 tokenDecimals = IERC20Metadata(asset).decimals();
-        require(tokenDecimals <= 36, "Unsupported token decimals");
+        uint8 tokenDecimals = assetDecimals[asset];
         return Math.mulDiv(amount, price, 10 ** tokenDecimals);
     }
 
@@ -385,7 +399,6 @@ contract LendingPool is Ownable, ReentrancyGuard {
         require(amount > 0, "Amount must be greater than zero");
         _accrueReserve(asset);
         require(_lenderLiquidity(asset) >= amount, "Insufficient pool liquidity");
-        priceOracle.getPrice(asset);
         uint256 existingDebtUSD = _userDebtValueUSD(msg.sender);
         uint256 newBorrowUSD = _valueInUSD(asset, amount);
         require(existingDebtUSD + newBorrowUSD <= _userBorrowCapacityUSD(msg.sender), "Exceeds borrowing capacity");
@@ -446,14 +459,14 @@ contract LendingPool is Ownable, ReentrancyGuard {
         if (closeLimit == 0) closeLimit = borrowerDebt;
         actualDebtRepaid = debtToRepay > closeLimit ? closeLimit : debtToRepay;
         uint256 seizeValueUSD = Math.mulDiv(_valueInUSD(debtAsset, actualDebtRepaid), LTV_DENOMINATOR + LIQUIDATION_BONUS_BPS, LTV_DENOMINATOR);
-        uint8 collateralDecimals = IERC20Metadata(collateralAsset).decimals();
+        uint8 collateralDecimals = assetDecimals[collateralAsset];
         collateralSeized = Math.mulDiv(seizeValueUSD, 10 ** collateralDecimals, priceOracle.getPrice(collateralAsset));
         uint256 availableCollateral = collateralBalance[collateralAsset][borrower];
         if (collateralSeized > availableCollateral) {
             collateralSeized = availableCollateral;
             uint256 cappedValue = _valueInUSD(collateralAsset, collateralSeized);
             uint256 repayValue = Math.mulDiv(cappedValue, LTV_DENOMINATOR, LTV_DENOMINATOR + LIQUIDATION_BONUS_BPS);
-            actualDebtRepaid = Math.mulDiv(repayValue, 10 ** IERC20Metadata(debtAsset).decimals(), priceOracle.getPrice(debtAsset));
+            actualDebtRepaid = Math.mulDiv(repayValue, 10 ** assetDecimals[debtAsset], priceOracle.getPrice(debtAsset));
             if (actualDebtRepaid > borrowerDebt) actualDebtRepaid = borrowerDebt;
         }
         require(actualDebtRepaid > 0 && collateralSeized > 0, "Liquidation too small");

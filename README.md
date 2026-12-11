@@ -8,6 +8,7 @@ MINI AAVE is a non-upgradeable EVM lending pool with mock USDC/WETH markets and 
 - Reserve-level supply shares and a cumulative simple-rate borrow index with per-borrower checkpoints. Borrow interest accrues on principal at the rate observed for each reserve interval, independent of when each borrower entered; accrued interest does not compound. Lender yield receives the reserve-factor-adjusted portion. Rates use a kinked utilization curve.
 - Live reserve totals, utilization, supply and borrow rates, borrowing capacity, health factor, collateral thresholds and liquidation bonus.
 - OpenZeppelin `SafeERC20`, ownership and reentrancy protections. Non-standard transfer-fee tokens are rejected through exact balance-delta checks.
+- Reserve token decimals are validated and cached at listing; the supported-asset registry is capped at 32 to bound cross-asset health-factor/oracle loops.
 - Owner-managed manual 8-decimal test prices plus validated Chainlink AggregatorV3 feeds with positive-answer, round and freshness checks.
 - React/TypeScript/Vite UI with wallet and chain checks, approval reuse, transaction feedback, market snapshots, portfolio values and pool event history.
 - A TypeScript/viem position monitor that discovers borrowers from pool events, checks health factors, and defaults to reporting-only mode. Sending liquidations is an explicit opt-in.

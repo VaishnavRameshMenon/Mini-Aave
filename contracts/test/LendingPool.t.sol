@@ -3,12 +3,39 @@
 pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/Test.sol";
+import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {MockWETH} from "../src/MockWETH.sol";
 import {LendingPool} from "../src/LendingPool.sol";
 
+contract MutableDecimalsERC20 is ERC20 {
+    uint8 private _mutableDecimals;
+
+    constructor(uint8 decimals_) ERC20("Mutable Decimals", "MDEC") { _mutableDecimals = decimals_; }
+    function decimals() public view override returns (uint8) { return _mutableDecimals; }
+    function setDecimals(uint8 decimals_) external { _mutableDecimals = decimals_; }
+    function mint(address to, uint256 amount) external { _mint(to, amount); }
+}
+
+contract FeeOnTransferERC20 is ERC20 {
+    constructor() ERC20("Fee Token", "FEE") {}
+    function mint(address to, uint256 amount) external { _mint(to, amount); }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (from != address(0) && to != address(0)) {
+            uint256 fee = value / 100;
+            super._update(from, to, value - fee);
+            super._update(from, address(0xdead), fee);
+        } else {
+            super._update(from, to, value);
+        }
+    }
+}
+
 contract LendingPoolTest is Test {
+    event LTVUpdated(address indexed asset, uint256 ltv);
+
     MockUSDC usdc;
     MockWETH weth;
     LendingPool pool;
@@ -18,6 +45,59 @@ contract LendingPoolTest is Test {
 
     function testDeployedPoolRuntimeFitsEIP170() public view {
         assertLt(address(pool).code.length, 24_576, "LendingPool exceeds EIP-170 runtime limit");
+    }
+
+    function testSetLTVEmitsAccessConfigurationEvent() public {
+        vm.expectEmit(true, false, false, true, address(pool));
+        emit LTVUpdated(address(usdc), 7000);
+        pool.setLTV(address(usdc), 7000);
+    }
+
+    function testListedAssetDecimalsAreCachedForHealthCalculations() public {
+        MutableDecimalsERC20 token = new MutableDecimalsERC20(18);
+        pool.addAsset(address(token));
+        pool.setAssetPrice(address(token), 1e8);
+        pool.setLTV(address(token), 7500);
+        token.mint(alice, 1 ether);
+
+        vm.prank(alice);
+        token.approve(address(pool), type(uint256).max);
+        vm.prank(alice);
+        pool.depositCollateral(address(token), 1 ether);
+
+        uint256 capacityBefore = pool.getBorrowCapacityUSD(alice);
+        token.setDecimals(0);
+
+        assertEq(pool.assetDecimals(address(token)), 18);
+        assertEq(pool.getBorrowCapacityUSD(alice), capacityBefore, "token metadata mutation must not alter collateral value");
+    }
+
+    function testSupportedAssetLoopBoundIsEnforced() public {
+        for (uint256 i = 2; i < pool.MAX_SUPPORTED_ASSETS(); ++i) {
+            MockUSDC additionalAsset = new MockUSDC();
+            pool.addAsset(address(additionalAsset));
+        }
+
+        MockUSDC overLimitAsset = new MockUSDC();
+        vm.expectRevert(bytes("Maximum supported assets reached"));
+        pool.addAsset(address(overLimitAsset));
+    }
+
+    function testFeeOnTransferSupplyRevertsWithoutCreatingAccounting() public {
+        FeeOnTransferERC20 token = new FeeOnTransferERC20();
+        pool.addAsset(address(token));
+        token.mint(alice, 1_000e18);
+        vm.prank(alice);
+        token.approve(address(pool), type(uint256).max);
+
+        vm.prank(alice);
+        vm.expectRevert(bytes("Unsupported transfer fee"));
+        pool.supply(address(token), 1_000e18);
+
+        assertEq(pool.getTotalSupplied(address(token)), 0);
+        assertEq(pool.getUserSupply(alice, address(token)), 0);
+        assertEq(token.balanceOf(address(pool)), 0);
+        assertEq(token.balanceOf(alice), 1_000e18);
     }
 
     function setUp() public {
@@ -848,7 +928,7 @@ contract LendingPoolTest is Test {
 
     // ── Edge: getUserBorrow returns 0 for user with no debt ──────
 
-    function testGetUserBorrowZeroForNonBorrower() public {
+    function testGetUserBorrowZeroForNonBorrower() public view {
         assertEq(pool.getUserBorrow(alice, address(usdc)), 0);
     }
 
