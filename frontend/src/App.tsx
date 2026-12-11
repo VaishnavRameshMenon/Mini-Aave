@@ -24,7 +24,6 @@ import {
 const USDC_DECIMALS = 6;
 const WETH_DECIMALS = 18;
 const ACTIVITY_BLOCK_RANGE = 2_000;
-const MAX_ACTIVITY_LOOKBACK = 10_000;
 const MAX_ACTIVITY_ROWS = 50;
 const ASSETS = [
   { symbol: "USDC", name: "Mock USD Coin", addressKey: "USDC" as const, decimals: USDC_DECIMALS },
@@ -57,6 +56,31 @@ function transactionErrorMessage(error: any) {
     return `Transaction reverted: ${detail}`;
   }
   return detail || "Transaction failed. Check the network, token balance, allowance, and pool liquidity.";
+}
+
+function activityRpcDetail(error: any) {
+  return String(error?.info?.error?.message || error?.error?.message || error?.reason || error?.shortMessage || error?.message || "");
+}
+
+function activityRangeLimit(error: any) {
+  const detail = activityRpcDetail(error);
+  const matches = [
+    /up to a?\s*(\d+)\s*block range/i,
+    /(?:maximum|max)\s+(?:eth_getLogs\s+)?(?:block )?range(?: is)?\s*(?:of|:)?\s*(\d+)\s*blocks?/i,
+    /range limited to\s*(\d+)\s*blocks?/i,
+  ];
+  for (const pattern of matches) {
+    const match = detail.match(pattern);
+    const limit = match ? Number(match[1]) : 0;
+    if (Number.isSafeInteger(limit) && limit > 0) return limit;
+  }
+  return null;
+}
+
+function safeActivityError(error: any) {
+  const detail = activityRpcDetail(error).replace(/https?:\/\/[^\s"'<>]+/gi, "[RPC endpoint]");
+  if (detail) return detail.slice(0, 260);
+  return "The configured read RPC did not return transaction logs.";
 }
 
 type Market = {
@@ -230,17 +254,17 @@ function App() {
       const chain = await provider.getNetwork();
       if (Number(chain.chainId) !== CHAIN_ID) throw new Error(`Read RPC is on chain ${chain.chainId}; expected ${CHAIN_ID}.`);
       const pool = new ethers.Contract(CONTRACTS.LENDING_POOL, PoolAbi, provider);
-      const userTopic = ethers.zeroPadValue(user, 32);
       const latestBlock = await provider.getBlockNumber();
-      // A zero deployment block is a common unset value. Never scan from
-      // genesis on a public RPC: that creates thousands of log requests and
-      // often trips provider range/rate limits. Keep the history window
-      // bounded while still including an explicitly configured deployment block.
-      const historyFloor = Math.max(DEPLOYMENT_BLOCK, latestBlock - MAX_ACTIVITY_LOOKBACK);
-      if (historyFloor > latestBlock) {
-        if (requestId === activitySequence.current) setActivity([]);
-        return;
+      if (CHAIN_ID === 11155111 && DEPLOYMENT_BLOCK <= 0) {
+        throw new Error("VITE_DEPLOYMENT_BLOCK must be set to the Sepolia LendingPool deployment block to scan history safely.");
       }
+      if (DEPLOYMENT_BLOCK > latestBlock) {
+        throw new Error(`VITE_DEPLOYMENT_BLOCK (${DEPLOYMENT_BLOCK}) is newer than the Sepolia RPC head (${latestBlock}).`);
+      }
+      // Scan from the configured deployment block. Pages run newest-first and
+      // stop only after collecting 50 wallet events, so no blocks are silently
+      // omitted when the wallet has fewer than 50 events.
+      const historyFloor = DEPLOYMENT_BLOCK;
       const regularEventTopics = [
         "Supplied(address,address,uint256)",
         "Withdrawn(address,address,uint256)",
@@ -248,33 +272,45 @@ function App() {
         "Repaid(address,address,uint256)",
         "CollateralDeposited(address,address,uint256)",
         "CollateralWithdrawn(address,address,uint256)",
+        "Liquidated(address,address,address,address,uint256,uint256)",
       ].map((signature) => ethers.id(signature));
-      const liquidationTopic = ethers.id("Liquidated(address,address,address,address,uint256,uint256)");
       let scanEnd = latestBlock;
       let allLogs: ethers.Log[] = [];
+      let rangeSize = ACTIVITY_BLOCK_RANGE;
       while (scanEnd >= historyFloor && allLogs.length < MAX_ACTIVITY_ROWS) {
-        const scanStart = Math.max(historyFloor, scanEnd - ACTIVITY_BLOCK_RANGE + 1);
-        // Query grouped event signatures, and keep requests sequential to avoid
-        // JSON-RPC batching/rate-limit failures on public Sepolia endpoints.
-        const regularLogs = await provider.getLogs({
-          address: CONTRACTS.LENDING_POOL,
-          fromBlock: scanStart,
-          toBlock: scanEnd,
-          topics: [regularEventTopics, userTopic],
+        const scanStart = Math.max(historyFloor, scanEnd - rangeSize + 1);
+        let chunkLogs: ethers.Log[];
+        try {
+          // A single topic-0 OR filter covers all six user actions plus
+          // liquidation. Decode and wallet-filter locally because Liquidated
+          // indexes the wallet in two different topic positions.
+          chunkLogs = await provider.getLogs({
+            address: CONTRACTS.LENDING_POOL,
+            fromBlock: scanStart,
+            toBlock: scanEnd,
+            topics: [regularEventTopics],
+          });
+        } catch (error) {
+          const providerLimit = activityRangeLimit(error);
+          const message = activityRpcDetail(error).toLowerCase();
+          const isRangeError = providerLimit !== null || message.includes("block range") || message.includes("too many blocks");
+          if (!isRangeError || rangeSize <= 1) throw error;
+          // Some RPC tiers (including Alchemy Free) enforce a small getLogs
+          // range. Adapt to the provider's stated cap and retry the same tail;
+          // scanEnd is unchanged, so no blocks are skipped.
+          rangeSize = Math.max(1, Math.min(rangeSize - 1, providerLimit ?? Math.floor(rangeSize / 2)));
+          continue;
+        }
+        const walletLogs = chunkLogs.filter((log) => {
+          const parsed = pool.interface.parseLog(log);
+          if (!parsed) return false;
+          if (parsed.name === "Liquidated") {
+            return String(parsed.args.liquidator).toLowerCase() === user.toLowerCase()
+              || String(parsed.args.borrower).toLowerCase() === user.toLowerCase();
+          }
+          return String(parsed.args.user).toLowerCase() === user.toLowerCase();
         });
-        const liquidatorLogs = await provider.getLogs({
-          address: CONTRACTS.LENDING_POOL,
-          fromBlock: scanStart,
-          toBlock: scanEnd,
-          topics: [liquidationTopic, userTopic],
-        });
-        const borrowerLogs = await provider.getLogs({
-          address: CONTRACTS.LENDING_POOL,
-          fromBlock: scanStart,
-          toBlock: scanEnd,
-          topics: [liquidationTopic, null, userTopic],
-        });
-        allLogs = [...allLogs, ...regularLogs, ...liquidatorLogs, ...borrowerLogs];
+        allLogs = [...allLogs, ...walletLogs];
         scanEnd = scanStart - 1;
       }
       allLogs = [...new Map(allLogs.map((log) => [`${log.transactionHash}-${log.index}`, log])).values()];
@@ -299,23 +335,23 @@ function App() {
       }).filter((row): row is NonNullable<typeof row> => row !== null);
       if (requestId === activitySequence.current) setActivity(rows);
     } catch (error) {
-      console.warn("Could not load on-chain activity", error);
       if (requestId === activitySequence.current) {
         setActivity([]);
         const message = String((error as any)?.shortMessage || (error as any)?.message || "").toLowerCase();
         const rpcError = error as any;
         const rpcCode = rpcError?.info?.error?.code ?? rpcError?.error?.code ?? rpcError?.code;
         const rpcDetail = String(rpcError?.info?.error?.message || rpcError?.error?.message || rpcError?.reason || message).toLowerCase();
-        // Avoid logging provider messages verbatim: some providers echo request
-        // metadata or credential-bearing endpoint details in RPC errors.
-        console.warn("Transaction history request failed", { code: String(rpcCode || "unknown") });
+        const safeDetail = safeActivityError(error);
+        // The detail is endpoint-redacted; it is also rendered so the provider
+        // failure is actionable rather than masked as a generic coalescing error.
+        console.warn("Transaction history request failed", { code: String(rpcCode || "unknown"), detail: safeDetail });
         setActivityError(message.includes("chain")
           ? "Transaction history is unavailable because the read connection is on the wrong network. Switch to Sepolia and refresh."
           : rpcDetail.includes("rate") || rpcDetail.includes("limit") || rpcCode === -32005
-            ? "The read RPC rate-limited the activity query. Refresh in a moment; the history scan is limited to recent blocks."
-            : message.includes("rpc url") || message.includes("rpc_url") || message.includes("read rpc")
-              ? "Transaction history needs a Sepolia read endpoint. Set VITE_RPC_URL in the Vercel project and redeploy."
-              : "Transaction history is temporarily unavailable. Check the Vercel VITE_RPC_URL setting and that its Sepolia RPC endpoint is reachable, then refresh.");
+            ? `The read RPC rejected the log query: ${safeDetail}`
+            : message.includes("deployment_block")
+              ? safeDetail
+              : `Transaction history could not be loaded: ${safeDetail}`);
       }
     } finally {
       if (requestId === activitySequence.current) setActivityLoading(false);
@@ -587,7 +623,7 @@ function App() {
 
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Supply & Borrow' && <>{renderPositions()}{renderManagePanel()}</>}
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <><section className="stats-grid"><article className="stat-card featured"><div className="stat-top"><span>USDC supplied</span></div><h2>{formatUserAmount(suppliedUSDC, 2, "USDC")}</h2></article><article className="stat-card"><div className="stat-top"><span>WETH supplied</span></div><h2>{formatUserAmount(suppliedWETH, 4, "WETH")}</h2></article><article className="stat-card"><div className="stat-top"><span>WETH collateral</span></div><h2>{formatUserAmount(collateralWETH, 4, "WETH")}</h2></article></section>{renderPositions()}<section className="position-card"><div className="section-heading"><div><h2>Risk overview</h2><p>Health factor</p></div></div><h2 className="health-value">{positionsLoading ? "Loading…" : positionsError ? "Unavailable" : healthFactor === '∞' ? '∞' : Number(healthFactor) > 0 ? Number(healthFactor).toFixed(3) : healthFactor}</h2><p className="stat-foot">{healthFactor === '∞' ? 'No outstanding debt recorded' : 'Positions below 1.0 may be liquidated.'}</p></section></>}
-          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Transactions' && <section className="positions-section"><div className="section-heading"><div><h2>On-chain activity</h2><p>Confirmed pool events for this wallet, read directly from the configured chain.</p></div></div>{activityLoading && <p className="stat-foot">Loading recent pool events…</p>}{activityError && <p className="error-foot">{activityError}</p>}<div className="action-panel activity-table-wrap"><table className="activity-table"><thead><tr><th>Action</th><th>Asset</th><th>Amount</th><th>Status</th><th>Time</th><th>Transaction</th></tr></thead><tbody>{activity.map((row) => <tr key={`${row.hash}-${row.type}`}><td>{row.type.replace("Collateral", "Collateral ")}</td><td>{row.asset}</td><td>{Number(row.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })}</td><td><span className="status-confirmed">Confirmed</span></td><td>{row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : `Block ${row.block}`}</td><td>{EXPLORER_URL ? <a href={`${EXPLORER_URL}/tx/${row.hash}`} target="_blank" rel="noreferrer">{row.hash.slice(0, 8)}…</a> : <span title={row.hash}>{row.hash.slice(0, 8)}…</span>}</td></tr>)}</tbody></table>{!activityLoading && !activityError && activity.length === 0 && <p className="stat-foot">No matching events were found in the recent block window. Set VITE_DEPLOYMENT_BLOCK to include older activity.</p>}</div></section>}
+          {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Transactions' && <section className="positions-section"><div className="section-heading"><div><h2>On-chain activity</h2><p>Confirmed pool events for this wallet, read directly from the configured chain.</p></div><button className="table-action" onClick={() => void loadActivity(account)} disabled={activityLoading}>{activityLoading ? "Refreshing…" : "Refresh"}</button></div>{activityLoading && <p className="stat-foot">Loading recent pool events…</p>}{activityError && <p className="error-foot">{activityError}</p>}<div className="action-panel activity-table-wrap"><table className="activity-table"><thead><tr><th>Action</th><th>Asset</th><th>Amount</th><th>Status</th><th>Time</th><th>Transaction</th></tr></thead><tbody>{activity.map((row) => <tr key={`${row.hash}-${row.type}`}><td>{row.type.replace("Collateral", "Collateral ")}</td><td>{row.asset}</td><td>{Number(row.amount).toLocaleString(undefined, { maximumFractionDigits: 6 })}</td><td><span className="status-confirmed">Confirmed</span></td><td>{row.timestamp ? new Date(row.timestamp * 1000).toLocaleString() : `Block ${row.block}`}</td><td>{EXPLORER_URL ? <a href={`${EXPLORER_URL}/tx/${row.hash}`} target="_blank" rel="noreferrer">{row.hash.slice(0, 8)}…</a> : <span title={row.hash}>{row.hash.slice(0, 8)}…</span>}</td></tr>)}</tbody></table>{!activityLoading && !activityError && activity.length === 0 && <p className="stat-foot">No matching transactions have been recorded since the configured LendingPool deployment block.</p>}</div></section>}
           {connected && correctNetwork && NETWORK_CONFIGURED && activePage === 'Portfolio' && <section className="position-card"><div className="section-heading"><div><h2>Borrowing capacity</h2><p>Calculated by the pool using configured oracle prices.</p></div></div><div className="position-row"><span>Debt value</span><strong>{formatUserUsd(Number(debtUsd))}</strong></div><div className="position-row"><span>Total capacity</span><strong>{formatUserUsd(Number(capacityUsd))}</strong></div><div className="position-row"><span>Available to borrow</span><strong>{formatUserUsd(Number(availableBorrowUsd))}</strong></div><div className="position-row"><span>Accrued interest</span><strong>{formatUserUsd(accruedInterestUsd)}</strong></div><div className="position-row"><span>Net position value</span><strong>{formatUserUsd(netPositionUsd)}</strong></div><p className="stat-foot">Health factor: {positionsLoading || positionsError ? "Unavailable" : healthFactor}. Positions below 1.0 may be liquidated.</p></section>}
           {message && <div className="status-message"><span className={busy ? 'loading-dot' : ''} />{message}</div>}
           <footer className="footer"><span>MINI AAVE</span><span>USDC / WETH</span></footer>
